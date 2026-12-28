@@ -8,7 +8,9 @@ services:
     environment:
       IRAN_BOURSE_CODAL_SITE_URL: https://www.codal.ir
       IRAN_BOURSE_CODAL_PAGE_GAP: "2"
+      IRAN_BOURSE_FLOW_DB: /home/bourse/data/flows.db
       TZ: Asia/Tehran
+    volumes: [flow-data:/home/bourse/data]
     ports:
       - "127.0.0.1:${CODAL_PORT:-18080}:8000"
     networks: [nginx]
@@ -27,3 +29,6 @@ networks:
     external: true
     name: nginx_default
 
+
+volumes:
+  flow-data:

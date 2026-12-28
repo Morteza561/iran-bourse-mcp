@@ -133,7 +133,9 @@ def _financial_statements(run):
     out = run.out
     assert_keys(out, "instrument latest units note")
     latest = out["latest"]
-    assert_keys(latest, "letter report income balance cashflow ratios")
+    assert_keys(latest, "letter report income balance cashflow ratios quality_checks")
+    assert latest["quality_checks"]["missing_statements"] == []
+    assert latest["quality_checks"]["positive_profit"] == (latest["income"]["items"]["net_profit"]["current"] > 0)
     assert "تلفیقی" not in latest["letter"]["title"] and "(شرکت" not in latest["letter"]["title"]  # own, not group or subsidiary
     inc, bal, cf = latest["income"]["items"], latest["balance"]["items"], latest["cashflow"]["items"]
     for item in (inc["revenue"], inc["net_profit"]):

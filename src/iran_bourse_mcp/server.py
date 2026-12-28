@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import functools
 import inspect
 from typing import Annotated, Any
@@ -15,7 +16,7 @@ except ImportError:  # MCP Python SDK 1.x
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
 
-from . import __version__
+from . import __version__, flow_archive
 from .client import UpstreamError
 from .dates import DateError
 from .glossary import lookup
@@ -137,7 +138,7 @@ async def market_watch(
     sort_by: Annotated[str, Field(description="last_pct, close_pct, value, volume, trades, market_cap, pe, effect_on_index")] = "value",
     descending: bool = True,
     limit: Annotated[int, Field(ge=1, le=700, description="Maximum rows to return (1-700); the server rejects larger values")] = 50,
-    detail: Annotated[str, Field(description="'compact' (default) or 'full' (every field incl. best bid/ask, limits, EPS, base volume, NAV)")] = "compact",
+    detail: Annotated[str, Field(description="'compact' (default) or 'census' (stock/base ids, trading mode, suspension conflicts and missing names) or 'full' (every field incl. best bid/ask, limits, EPS, base volume, NAV)")] = "compact",
 ) -> dict:
     """Whole-market table (دیده‌بان بازار) of the exchange's own feed: about 3,700 instruments (shares, base market, funds, bonds, options, futures, rights, commodities) on Bourse and Fara Bourse, filtered, sorted and paged in one call. To find instruments by conditions use screen_stocks."""
     return await svc().market_watch(market, security_type, industry, board, min_value, only_traded, sort_by, descending, limit, detail)
@@ -337,10 +338,21 @@ async def technical_indicators(
 
 @tool()
 async def real_legal_flow(
-    symbol: Symbol,
+    symbol: Symbol | list[str],
     days: Annotated[int, Field(ge=0, le=90, description="How many past trading days of history to add (0 = latest session only) (max 90)")] = 10,
+    sessions: Annotated[list[str] | None, Field(description="For batch mode supply 1-21 consecutive exchange sessions YYYY-MM-DD newest first. Include today only after publication.")] = None,
 ) -> dict:
-    """Real vs legal buying/selling (حقیقی و حقوقی): counts, per-capita, buyer power, net money flow, with daily history."""
+    """Real/legal flow. For exact published rial totals, power and 3/5/10/20-session ratios pass up to 5 symbols plus sessions (overrides days). Missing dates stop rolling calculations. Single symbol without sessions returns live estimates plus history."""
+    if sessions is not None or isinstance(symbol,list):
+        symbols=symbol if isinstance(symbol,list) else [symbol]
+        if not sessions or len(sessions)>21 or not 1<=len(symbols)<=5 or any(not v.strip() or len(v)>64 for v in symbols):
+            raise InputError("Supply 1-5 symbols and 1-21 session dates")
+        try:
+            if sorted({dt.date.fromisoformat(v).isoformat() for v in sessions},reverse=True)!=sessions:
+                raise ValueError
+        except ValueError as exc:
+            raise InputError("Unique YYYY-MM-DD dates newest first required") from exc
+        return await flow_archive.batch(svc(),symbols,sessions)
     return await svc().real_legal_flow(symbol, days)
 
 
@@ -670,10 +682,10 @@ def find_stocks(criteria: str) -> str:
 def smart_money_scan() -> str:
     """Find symbols where real-person buying power and money inflow stand out."""
     return (
-        "Scan for accumulation: call top_movers with kind=real_buyer_power and kind=real_inflow, then for the top "
-        "5 symbols call real_legal_flow (days=10) and trade_summary. Flag symbols where real inflow persists for "
-        "several days with buyer power above 1 and volume above its average, and say why they might be false "
-        "positives (block deals, queue effects). Not investment advice."
+        "Screen stocks and base separately, reconcile all pages and isolate special boards and suspended names. "
+        "Apply price and liquidity gates before ranking. Check every eligible name in real_legal_flow batches of 5 "
+        "with 21 consecutive market sessions newest first. Report missing history separately. Compare against "
+        "verified index constituents or label peer proxies. Check block trades, queues and filings. No investment advice."
     )
 
 

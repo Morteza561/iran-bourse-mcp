@@ -297,7 +297,16 @@ class Bourse:
         rows.sort(key=lambda r: (r[key] is None, -(r[key] or 0) if descending else (r[key] or 0)))
         matched = len(rows)
         rows = rows[: _clamp(limit, 1, 700)]
-        if detail != "full":
+        census = {}
+        if detail == "census":
+            modes = {str(v["insCode"]):v.get("yMarNSC") for v in await self.api.market_watch_all() if v.get("insCode")}
+            suspended = {str(v["insCode"]) for source in (1, 2) for v in await self.api.supervision_list(source,3) if v.get("insCode")}
+            census = {"suspended_codes_all_markets":sorted(suspended), "truncated":matched>len(rows), "listing_coverage_verified":False}
+            rows = [{**{k:r.get(k) for k in ("symbol","market","board_code","ins_code","instrument_id","sector_code","volume")},
+                     "trading_mode":modes.get(r.get("ins_code")), "suspended":r.get("ins_code") in suspended,
+                     "conflict":bool(r.get("volume") and r.get("ins_code") in suspended),
+                     "normal_mode":modes.get(r.get("ins_code"))=="NO" and r.get("board_code")!="NS"} for r in rows]
+        elif detail != "full":
             rows = [_compact_watch(r) for r in rows]
         else:
             rows = [{k: v for k, v in r.items() if k != "book"} for r in rows]
@@ -305,7 +314,7 @@ class Bourse:
         if not rows and only_traded:
             note = await self._idle_note("market_snapshot(date=<that day>) gives its end-of-day table.")
         return {
-            "total_instruments": total, "source": self.market_source, "matched": matched, "returned": len(rows),
+            **census, "total_instruments": total, "source": self.market_source, "matched": matched, "returned": len(rows),
             "sorted_by": sort_by, "rows": rows, "units": "rial", "note": note,
         }
 
@@ -1743,7 +1752,7 @@ class Bourse:
             out["monthly_summary"] = {k: v for k, v in summary.items() if k not in ("tables",) and k not in out["report"]}
         elif ds.get("type") == CODAL_STATEMENTS and tables:
             name = next((o["name"] for o in out["sheets"] if o["sheet"] == out["sheet"]), "")
-            kind = next((k for k in ("income", "balance", "cashflow") if cr.pick_sheet([{"sheet": 0, "name": name}], k) == 0), None)
+            kind = next((k for k in ("income", "balance", "cashflow") if cr.pick_sheet([{"sheet": 0, "name": name}], k, "تلفیقی" in cr.key(name)) == 0), None)
             if kind:
                 out["key_items"] = cr.statement(tables[0], kind, out["report"].get("fiscal_year_end"))
         if out["sheets"] and len(out["sheets"]) > 1:
@@ -1781,13 +1790,13 @@ class Bourse:
         best: dict[tuple, dict] = {}
         for r in rows:
             end, months, cons = self._period_of(r.get("Title") or "")
-            if end is None or (consolidated is not None and cons != consolidated):
+            if end is None or (consolidated and not cons):
                 continue
-            k = (end, months, cons)
+            k = (end, months, cons if consolidated is None else consolidated)
             audited = "حسابرسی شده" in cr.tidy(r.get("Title") or "")
             rank = (audited, r.get("PublishDateTime") or "")
             if k not in best or rank > best[k]["_rank"]:
-                best[k] = {**r, "_rank": rank, "_end": end, "_months": months, "_consolidated": cons}
+                best[k] = {**r, "_rank": rank, "_end": end, "_months": months, "_consolidated": cons if consolidated is None else consolidated}
         return sorted(best.values(), key=lambda r: (r["_end"], r["_months"] or 0, r["_rank"]), reverse=True)
 
     async def _statement_set(self, row: dict, kinds: tuple[str, ...]) -> dict:
@@ -1798,7 +1807,7 @@ class Bourse:
         shown = cr.selected_sheet(first)
         out: dict[str, Any] = {"letter": shape.shape_codal_letter(row, CODAL_SITE), "report": None}
         for kind in kinds:
-            sid = cr.pick_sheet(options, kind)
+            sid = cr.pick_sheet(options, kind, row.get("_consolidated", False))
             if sid is None:
                 out[kind] = {"available": False}
                 continue
@@ -1806,9 +1815,13 @@ class Bourse:
             ds = cr.datasource(html)
             if ds and out["report"] is None:
                 out["report"] = cr.meta(ds)
+                out["report"]["consolidated"] = row.get("_consolidated", False)
+            if ds and cr.selected_sheet(html) not in (None, sid):
+                raise UpstreamError("Codal returned a different statement sheet")
             tables = cr.grids(ds) if ds else []
             fy_end = (out["report"] or {}).get("fiscal_year_end")
             out[kind] = cr.statement(tables[0], kind, fy_end) if tables else {"available": False}
+            out[kind]["sheet"] = sid
         if out["report"] is None:
             raise UpstreamError(f"Codal letter {row.get('TracingNo')} has no structured statements")
         return out
@@ -1860,6 +1873,14 @@ class Bourse:
         months = latest["report"].get("period_months")
         if (months or 12) < 12:
             await self._fill_last_year(symbol, latest, consolidated)
+        profit = latest["income"].get("items", {}).get("net_profit", {}).get("current")
+        cash = latest["cashflow"].get("items", {}).get("operating_cash_flow", {}).get("current")
+        latest["quality_checks"] = {
+            "positive_profit": profit > 0 if profit is not None else None,
+            "positive_operating_cash": cash > 0 if cash is not None else None,
+            "cash_exceeds_profit": cash > profit if None not in (cash, profit) else None,
+            "missing_statements": [k for k in ("income","balance","cashflow") if not latest[k].get("items")],
+        }
         latest["ratios"] = cr.ratios(latest["income"], latest["balance"], latest["cashflow"], months)
         out: dict[str, Any] = {"instrument": inst.brief(), "latest": latest}
         if history > 1:

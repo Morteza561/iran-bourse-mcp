@@ -5,5 +5,6 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir . && useradd --create-home bourse
+RUN install -d -o bourse -g bourse /home/bourse/data
 USER bourse
 ENTRYPOINT ["iran-bourse-mcp"]

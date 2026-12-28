@@ -308,11 +308,11 @@ SHEET_NAMES = {  # sheet drop-down names, matched with key()
 }
 
 
-def pick_sheet(options: list[dict], kind: str) -> int | None:
+def pick_sheet(options: list[dict], kind: str, consolidated: bool = False) -> int | None:
     for want in SHEET_NAMES[kind]:
         for o in options:
             k = key(o["name"])
-            if k.startswith(want) and "جامع" not in k and "تلفیقی" not in k:
+            if k.startswith(want) and "جامع" not in k and ("تلفیقی" in k) == consolidated:
                 return o["sheet"]
     return None
 
