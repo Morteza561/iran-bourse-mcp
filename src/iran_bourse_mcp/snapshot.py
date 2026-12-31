@@ -185,3 +185,29 @@ def universe(day):
             }
         )
     return rows
+
+
+def observed_days(db, end, count):
+    return [r[0] for r in db.execute(
+        "SELECT DISTINCT date FROM daily_prices WHERE date<=? AND value>0 AND volume>0 ORDER BY date DESC LIMIT ?",
+        (end, count))]
+
+
+def flow_window(day, count):
+    from . import shape
+    from .archive_sync import FLOW, PRICE
+
+    uri = Path(os.environ["IRAN_BOURSE_SNAPSHOT"]).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("BEGIN")
+        dates = observed_days(db, day, count)
+        if len(dates) < count or dates[0] != day:
+            return {"status": "insufficient_sessions", "dates": dates, "rows": []}
+        fields = ",".join(["p."+k for k in PRICE] + ["c."+k for k in FLOW])
+        rows = db.execute(f"""
+            SELECT p.ins_code,i.symbol,i.sector_code,p.date,{fields}
+            FROM daily_prices p LEFT JOIN client_types c USING(ins_code,date)
+            LEFT JOIN instruments i USING(ins_code)
+            WHERE p.date BETWEEN ? AND ? AND p.value>0 AND p.volume>0
+            ORDER BY p.date""", (dates[-1], day))
+        return shape.flow_window(rows, dates)

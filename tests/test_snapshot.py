@@ -49,3 +49,17 @@ async def test_offline_snapshot(tmp_path, monkeypatch):
     assert bulk["coverage"]["rejected"] == 1 and bulk["coverage"]["complete"] == 0
     with pytest.raises(ValueError):
         snapshot._verify(path, "bad")
+
+def test_verified_window():
+    from iran_bourse_mcp import shape
+
+    price = [10, 11, 8, 9, 9, 10, 10, 100, 2]
+    flow = [8, 2, 5, 5, 2, 1, 1, 1, 80, 20, 50, 50]
+    rows = [[code, "X", "27", day, *price, *flow] for code, day in [(1, "a"), (1, "b"), (2, "a")]]
+    out = shape.flow_window(rows, ["b", "a"])
+    assert out["excluded_incomplete"] == 1
+    row = out["rows"][0]
+    assert row["estimated_power"] == 0.8 and row["net_individual_rial"] == 60
+    assert row["estimated_change_pct"] == -19 and row["estimated_divergence"]
+    rows[0][-1] += 1
+    assert not shape.flow_window(rows, ["b", "a"])["rows"]

@@ -1421,3 +1421,37 @@ def daily_screen(rows, clients, filings, min_value, sector, *, multifactor=False
         "with_monthly": sum("monthly" in r for r in results),
         "note": "Undated bulk feeds. Net rial estimated at VWAP. Sector median includes issuer. Indexed filings may lag or include amendments. Verify before use.",
     }
+
+
+def flow_window(records, dates):
+    """Only rank continuous, fully reconciled observations. Dates run newest first."""
+    import math
+
+    histories = defaultdict(list)
+    coverage = {d: {"traded": 0, "verified": 0} for d in dates}
+    for code, symbol, sector, day, *data in records:
+        price, flow = data[:9], data[9:]
+        coverage[day]["traded"] += 1
+        series = histories[code]
+        if all(x is not None and x >= 0 for x in flow) and consistent_flow(price, flow):
+            coverage[day]["verified"] += 1
+            series.append((day, symbol, sector, price, flow))
+    rows = []
+    for code, series in histories.items():
+        if [x[0] for x in reversed(series)] != dates:
+            continue
+        _, symbol, sector, _, _ = series[-1]
+        totals = [sum(v) for v in zip(*(x[4] for x in series), strict=True)]
+        net = [x[4][8] - x[4][10] for x in series]
+        turnover = sum(x[3][7] for x in series)
+        power = totals[8]*totals[6]/(totals[10]*totals[4]) if totals[10] and totals[4] else None
+        changes = [x[3][3]/x[3][5] for x in series if (x[3][5] or 0)>0 and (x[3][3] or 0)>0]
+        change = round((math.prod(changes)-1)*100, 3) if len(changes)==len(dates) else None
+        rows.append({"ins_code": code, "symbol": symbol, "lookup_sector": sector, "value_rial": turnover,
+                     "net_individual_rial": sum(net), "inflow_days": sum(x>0 for x in net),
+                     "estimated_power": _r(power, 3), "estimated_flow_pct": round(sum(net)*100/turnover, 3),
+                     "estimated_change_pct": change, "estimated_divergence": None if change is None else change*sum(net)<0})
+    rows.sort(key=lambda r: (-r["net_individual_rial"], r["ins_code"]))
+    return {"dates": dates, "coverage": coverage, "excluded_incomplete": len(histories)-len(rows),
+            "matched": len(rows), "rows": rows, "status": "ok" if rows else "no_complete_histories",
+            "note": "All asset classes. Observed trading dates only. Labels and sectors are current lookups. Power compares total individual value per summed daily participant count. Change compounds close/yesterday. Divergence means opposing price and flow signs."}

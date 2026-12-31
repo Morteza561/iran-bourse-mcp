@@ -196,8 +196,9 @@ async def historical_universe(
     date: str,
     offset: Annotated[int, Field(ge=0)] = 0,
     limit: Annotated[int, Field(ge=1, le=200)] = 100,
+    sessions: Annotated[int, Field(ge=1, le=20)] = 1,
 ) -> dict:
-    """Observed market membership, activity and reconciled flows in rial for an ISO date. Includes inactive watch rows."""
+    """عضویت و جریان پول. ISO date. One session includes inactive observations. For 2–20 observed sessions rank only complete reconciled histories by individual net Rial flow with price divergence and power."""
     from collections import Counter
 
     from . import snapshot
@@ -208,6 +209,11 @@ async def historical_universe(
         raise InputError("Use YYYY-MM-DD.") from exc
     if not os.getenv("IRAN_BOURSE_SNAPSHOT"):
         return {"date": day, "status": "disabled", "rows": []}
+    if sessions > 1:
+        result = await asyncio.to_thread(snapshot.flow_window, day, sessions)
+        rows = result.pop("rows")
+        return {**result, "date": day, "rows": rows[offset:offset+limit],
+                "next_offset": offset+limit if offset+limit < len(rows) else None}
     rows = await asyncio.to_thread(snapshot.universe, day)
     return {
         "date": day,
