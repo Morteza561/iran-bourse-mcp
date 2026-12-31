@@ -134,3 +134,14 @@ async def test_existing_gap_requeued_once_from_contract_feed(db, monkeypatch):
     api.instrument_info.assert_not_called()
     api.daily_prices.assert_awaited_once()
     assert db.execute("SELECT status FROM archive_checks").fetchone() == ("checked",)
+
+
+def test_bad_dates_do_not_discard_valid_history(db):
+    bad = dict(BAR, dEven=20261229, priceFirst=10000)
+    flows = [CLIENT, dict(CLIENT, recDate=20261229)]
+    result = sync.merge(db, "1", "2026-12-01", "2026-12-30", [bad, BAR], flows)
+    assert result == (1, 1, ["2026-12-29"])
+    assert db.execute("SELECT date FROM daily_prices").fetchall() == [("2026-12-30",)]
+    duplicate = dict(CLIENT, buy_I_Value=5)
+    assert sync.merge(db, "1", "2026-12-01", "2026-12-30", [BAR], [CLIENT, duplicate])[2] == ["2026-12-30"]
+    assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22,)

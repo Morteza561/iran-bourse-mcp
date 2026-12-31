@@ -23,7 +23,7 @@ from .text import ascii_digits, clean
 # --------------------------------------------------------------------------- helpers
 
 
-def archive_rows(code, rows, start, end, *, flows=False):
+def archive_rows(code, rows, start, end, *, flows=False, rejected=None):
     """Map dated TSETMC histories to Tehran Stocks column order. Never infer missing trades."""
     fields = ("priceFirst priceMax priceMin pClosing pDrCotVal priceYesterday qTotTran5J qTotCap zTotTran").split()
     if flows:
@@ -38,16 +38,30 @@ def archive_rows(code, rows, start, end, *, flows=False):
         if not start <= day <= end:
             continue
         dt.date.fromisoformat(day)
-        values = [row[k] for k in fields]
+        if rejected is not None and day in rejected:
+            continue
+        values = [row.get(k) for k in fields]
         if any(type(n) not in (int, float) or not 0 <= n < 2**63 or int(n) != n for n in values):
+            if rejected is not None:
+                rejected.add(day)
+                result.pop(day, None)
+                continue
             raise ValueError("invalid history number")
         v = list(map(int, values))
         if not flows:
             if not any(v[6:]) and not any(v[:3]):
                 v[:3] = [v[3]] * 3  # Tehran Stocks convention for a zero-trade day
             if not v[3] or (v[8] and not (0 < v[2] <= v[0] <= v[1] and v[2] <= v[4] <= v[1] and v[6] and v[7])):
+                if rejected is not None:
+                    rejected.add(day)
+                    result.pop(day, None)
+                    continue
                 raise ValueError("invalid price range")
         if day in result and result[day] != v:
+            if rejected is not None:
+                rejected.add(day)
+                result.pop(day, None)
+                continue
             raise ValueError("conflicting duplicate")
         result[day] = v
     return result

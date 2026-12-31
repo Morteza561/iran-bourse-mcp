@@ -60,12 +60,17 @@ def _write(db, table, columns, code, rows):
 
 
 def merge(db, code, start, end, bars, clients, size=None):
-    prices = shape.archive_rows(code, bars, start, end)
-    flows = shape.archive_rows(code, clients, start, end, flows=True)
-    if not prices:
+    rejected = set()
+    prices = shape.archive_rows(code, bars, start, end, rejected=rejected)
+    flows = shape.archive_rows(code, clients, start, end, flows=True, rejected=rejected)
+    if rejected:
+        log.warning("archive rejected code=%s dates=%s", code, sorted(rejected)[:10])
+        for day in rejected:
+            prices.pop(day, None)
+    if not prices and not rejected:
         raise ValueError("empty price history")
     valid = {d: row for d, v in flows.items() if (row := shape.contract_flow(prices.get(d), v, size))}
-    gaps = {d for d, v in prices.items() if v[8] and d not in valid} | (
+    gaps = rejected | {d for d, v in prices.items() if v[8] and d not in valid} | (
         flows.keys() - prices.keys()
     )
     with db:
@@ -193,6 +198,11 @@ async def batch(db, api, target):
             db.executemany("INSERT OR IGNORE INTO archive_contracts(ins_code,size) VALUES(?,?)", sizes)
             db.execute("""UPDATE sync_queue SET attempts=0, retry=0 WHERE ins_code IN (
                 SELECT ins_code FROM archive_checks WHERE status IN ('failed','incomplete'))""")
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS archive_repairs(name TEXT PRIMARY KEY)")
+        if db.execute("INSERT OR IGNORE INTO archive_repairs VALUES('isolate_bad_sessions')").rowcount:
+            db.execute("""UPDATE sync_queue SET attempts=0,retry=0 WHERE ins_code IN (
+                SELECT ins_code FROM archive_checks WHERE status='failed')""")
     end = target.isoformat()
     if not db.execute("SELECT 1 FROM sync_queue WHERE target=?", (end,)).fetchone():
         watch = await api.market_watch_all()
@@ -203,7 +213,7 @@ async def batch(db, api, target):
         WHERE attempts<3 AND retry<=? ORDER BY attempts,priority,target,ins_code LIMIT 40""",
         (int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp()),),
     ).fetchall()
-    prices = flows = failures = 0
+    prices = flows = failures = request_failures = 0
     for code, since, priority in queue:
         start = dt.date.fromisoformat(since) - dt.timedelta(days=7)
         days = (target - start).days
@@ -233,6 +243,7 @@ async def batch(db, api, target):
             )
             if getattr(exc, "status", None) in (403, 429):
                 raise
+            request_failures += isinstance(exc, UpstreamError)
             gaps = [since]
             status = "failed"
         failures += bool(gaps)
@@ -254,7 +265,7 @@ async def batch(db, api, target):
                     code,
                 ),
             )
-        if failures >= 5 and not prices and not flows:
+        if request_failures >= 5 and not prices and not flows:
             return 900
     if queue:
         log.info(
