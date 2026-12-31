@@ -320,9 +320,10 @@ async def price_history(
     limit: Annotated[int, Field(ge=1, le=5000, description="Newest rows to return (max 5000). 250 daily rows is about 70 KB; for long ranges use granularity instead of a big limit")] = 250,
     adjusted: Annotated[bool, Field(description="Back-adjust for capital increases/dividends (تعدیل شده)")] = False,
     granularity: Annotated[str, Field(description="'daily' (default), 'weekly' (Saturday-start), 'monthly' or 'yearly' (Jalali) bars: open/high/low/close, summed volume and value, change % per period")] = "daily",
+    archive: Annotated[bool, Field(description="Use offline Tehran Stocks history only. Check archive_last and outside_coverage. Adjustment basis ends at the snapshot.")] = False,
 ) -> dict:
     """OHLCV price history since listing (تاریخچه قیمت), daily or aggregated to weekly/monthly/yearly bars, optionally back-adjusted for capital increases and dividends. For long ranges prefer granularity='monthly' or 'yearly' over thousands of daily rows."""
-    return await svc().price_history(symbol, from_date, to_date, limit, adjusted, granularity)
+    return await svc().price_history(symbol, from_date, to_date, limit, adjusted, granularity, archive)
 
 
 @tool()
@@ -344,9 +345,10 @@ async def real_legal_flow(
     symbol: Symbol | list[str],
     days: Annotated[int, Field(ge=0, le=90, description="How many past trading days of history to add (0 = latest session only) (max 90)")] = 10,
     sessions: Annotated[list[str] | None, Field(description="For batch mode supply 1-21 consecutive exchange sessions YYYY-MM-DD newest first. Include today only after publication.")] = None,
+    archive: Annotated[bool, Field(description="Offline Tehran Stocks only. Requires sessions. Missing or inconsistent rows stop rolling metrics.")] = False,
 ) -> dict:
     """Real/legal flow. For exact published rial totals, power and 3/5/10/20-session ratios pass up to 5 symbols plus sessions (overrides days). Missing dates stop rolling calculations. Single symbol without sessions returns live estimates plus history."""
-    if sessions is not None or isinstance(symbol,list):
+    if archive or sessions is not None or isinstance(symbol,list):
         symbols=symbol if isinstance(symbol,list) else [symbol]
         if not sessions or len(sessions)>21 or not 1<=len(symbols)<=5 or any(not v.strip() or len(v)>64 for v in symbols):
             raise InputError("Supply 1-5 symbols and 1-21 session dates")
@@ -355,7 +357,7 @@ async def real_legal_flow(
                 raise ValueError
         except ValueError as exc:
             raise InputError("Unique YYYY-MM-DD dates newest first required") from exc
-        return await flow_archive.batch(svc(),symbols,sessions)
+        return await flow_archive.batch(svc(), symbols, sessions, archive)
     return await svc().real_legal_flow(symbol, days)
 
 

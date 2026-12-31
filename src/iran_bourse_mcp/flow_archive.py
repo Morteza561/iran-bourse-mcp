@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from statistics import median
 
+from . import snapshot
 from .client import UpstreamError
 from .dates import tehran_now
 
@@ -102,27 +103,52 @@ async def history(api, code, dates):
                             if dates[-1] <= k <= dates[0]
                         ],
                     )
-            rows = [data[k] for k in dates if k in data]
-            missing = [k for k in dates if k not in data]
-            return dict(
-                ins_code=code,
-                missing=missing,
-                rows=rows,
-                summary=summarize(rows[: dates.index(missing[0])] if missing else rows),
-            )
+            return _result(code, dates, data)
 
 
-async def batch(service, symbols, dates):
+def _result(code, dates, data):
+    rows = [data[k] for k in dates if k in data]
+    missing = [k for k in dates if k not in data]
+    return dict(
+        ins_code=code,
+        missing=missing,
+        rows=rows,
+        summary=summarize(rows[: dates.index(missing[0])] if missing else rows),
+    )
+
+
+def _offline(symbol, dates):
+    inst, rows = snapshot.flow_rows(symbol, dates)
+    data = {}
+    rejected = []
+    for row in rows:
+        try:
+            item = session(row, inst.ins_code)
+            if not row["volume"] or row["buys"] != row["sells"] or row["buys"] != row["volume"] or item["value_rial"] != row["value"]:
+                raise ValueError("unreconciled archive totals")
+        except (ValueError, TypeError, KeyError, OverflowError):
+            rejected.append(row["recDate"])
+            continue
+        data[item["date"]] = item
+    result = _result(inst.ins_code, dates, data)
+    result["rejected"] = [day for day in dates if day.replace("-", "") in rejected]
+    return result
+
+
+async def batch(service, symbols, dates, archive=False):
     result = []
     for symbol in dict.fromkeys(symbols):
         try:
-            inst = await service._inst(symbol)
-            item = await history(service.api, inst.ins_code, dates)
+            if archive:
+                item = await asyncio.to_thread(_offline, symbol, dates)
+            else:
+                inst = await service._inst(symbol)
+                item = await history(service.api, inst.ins_code, dates)
         except (UpstreamError, ValueError, LookupError, TimeoutError) as exc:
-            item = {"error": type(exc).__name__}
+            item = {"error": str(exc) if archive else type(exc).__name__}
         result.append({"requested": symbol, **item})
     return {
-        "source": "TSETMC ClientType history",
+        "source": snapshot.SOURCE if archive else "TSETMC ClientType history",
         "basis": "published rial, requested dates newest first",
         "results": result,
     }

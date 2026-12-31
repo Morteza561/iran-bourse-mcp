@@ -388,6 +388,7 @@ OHLCV price history since listing (تاریخچه قیمت), daily or aggregated
 | `limit` | integer | Newest rows to return (max 5000). 250 daily rows is about 70 KB; for long ranges use granularity instead of a big limit (default `250`) |
 | `adjusted` | boolean | Back-adjust for capital increases/dividends (تعدیل شده) (default `False`) |
 | `granularity` | string | 'daily' (default), 'weekly' (Saturday-start), 'monthly' or 'yearly' (Jalali) bars: open/high/low/close, summed volume and value, change % per period (default `daily`) |
+| `archive` | boolean | Use offline Tehran Stocks history only. Check archive_last and outside_coverage. Adjustment basis ends at the snapshot. (default `False`) |
 
 ### `technical_indicators`
 
@@ -412,6 +413,7 @@ Real/legal flow. For exact published rial totals, power and 3/5/10/20-session ra
 | `symbol`* | string/array |  |
 | `days` | integer | How many past trading days of history to add (0 = latest session only) (max 90) (default `10`) |
 | `sessions` | array | For batch mode supply 1-21 consecutive exchange sessions YYYY-MM-DD newest first. Include today only after publication. |
+| `archive` | boolean | Offline Tehran Stocks only. Requires sessions. Missing or inconsistent rows stop rolling metrics. (default `False`) |
 
 ### `shareholders`
 

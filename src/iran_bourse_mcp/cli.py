@@ -178,7 +178,15 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
         return
 
+    import os
+
     from .server import mcp
+    if os.getenv("IRAN_BOURSE_SEED_SNAPSHOT") == "1" and os.getenv("IRAN_BOURSE_SNAPSHOT"):
+        from pathlib import Path
+        from threading import Thread
+
+        from .snapshot import seed
+        Thread(target=seed, args=(Path(os.environ["IRAN_BOURSE_SNAPSHOT"]),), daemon=True).start()
 
     transport = getattr(args, "transport", "stdio")
     if transport == "stdio":

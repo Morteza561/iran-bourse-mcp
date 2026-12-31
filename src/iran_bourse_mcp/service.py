@@ -19,6 +19,7 @@ from . import (
     energy,
     screener,
     shape,
+    snapshot,
     status,
     technical,
     toplists,
@@ -1157,9 +1158,13 @@ class Bourse:
         limit: int = 250,
         adjusted: bool = False,
         granularity: str = "daily",
+        archive: bool = False,
     ) -> dict:
-        inst = await self._inst(symbol)
-        raw = await self.api.daily_prices(inst.ins_code)
+        if archive:
+            inst, raw = await asyncio.to_thread(snapshot.prices, symbol)
+        else:
+            inst = await self._inst(symbol)
+            raw = await self.api.daily_prices(inst.ins_code)
         series, events = shape.shape_daily_prices(raw, adjusted=adjusted)
         start, end = _date_arg(from_date), _date_arg(to_date)
         if start:
@@ -1179,6 +1184,10 @@ class Bourse:
             "instrument": inst.brief(),
             "adjusted": adjusted,
             "adjustment_events": events if adjusted else None,
+            **({"source": snapshot.SOURCE, "archive_first": fmt_date(raw[0]["dEven"]),
+                "archive_last": fmt_date(raw[-1]["dEven"]),
+                "outside_coverage": bool((start and start < raw[0]["dEven"]) or (end and end > raw[-1]["dEven"]))}
+               if archive else {}),
             "total_in_range": total,
             "returned": len(series),
             "rows": series,

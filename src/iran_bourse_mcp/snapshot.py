@@ -1,0 +1,114 @@
+"""Read the optional Tehran Stocks snapshot offline. Never infer a live value from it."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import httpx
+
+from .client import UpstreamError
+from .resolver import Instrument
+from .text import match_key
+
+SOURCE = "Tehran Stocks SQLite snapshot (TSETMC, offline)"
+
+
+URL = "https://github.com/ghodsizadeh/tehran-stocks/releases/download/data-latest/tse.sqlite.zst"
+PACKED = "b3dd903c31670ac2d74ab3e4899a7aa67da56868c77115987fbd823a80ba80fd"
+UNPACKED = "5baf6e5341248bfde6a0e1b6d92fc1c6dd8e54d40602121886096003566d9e16"
+
+
+def _verify(path: Path, expected: str) -> None:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError("unapproved snapshot checksum")
+
+
+def seed(path: Path) -> None:
+    """Optional one-time import. A changed upstream release requires an explicit new audit."""
+    if path.exists():
+        return
+    log = logging.getLogger(__name__)
+    try:
+        if shutil.disk_usage(path.parent).free < 2 * 1024**3:
+            raise OSError("insufficient free space")
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            packed, ready = Path(tmp) / "snapshot.zst", Path(tmp) / "snapshot.db"
+            with httpx.stream("GET", URL, follow_redirects=True, timeout=60) as response, packed.open("wb") as target:
+                response.raise_for_status()
+                for chunk in response.iter_bytes(1024 * 1024):
+                    if target.tell() + len(chunk) > 212178585:
+                        raise ValueError("oversized snapshot")
+                    target.write(chunk)
+            _verify(packed, PACKED)
+            subprocess.run(["zstd", "-qd", str(packed), "-o", str(ready)], check=True, timeout=180)
+            _verify(ready, UNPACKED)
+            if not path.exists():
+                ready.replace(path)
+        log.info("market snapshot ready")
+    except (httpx.HTTPError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("market snapshot import failed: %s. Live services unaffected.", type(exc).__name__)
+
+
+@contextmanager
+def _reader(symbol: str):
+    path = os.environ.get("IRAN_BOURSE_SNAPSHOT")
+    if not path:
+        raise UpstreamError("No market snapshot configured. Omit archive for live data.")
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            key = match_key(symbol)
+            if not key:
+                raise UpstreamError("Provide a symbol or insCode")
+            query = "SELECT ins_code, symbol, name, flow FROM instruments"
+            if key.isdecimal():
+                rows = db.execute(query + " WHERE ins_code=?", (key,)).fetchall()
+            else:
+                rows = [r for r in db.execute(query) if match_key(r[1]) == key]
+            if len(rows) != 1:
+                raise UpstreamError("Missing or ambiguous snapshot symbol. Use an exact insCode.")
+            yield db, Instrument(*rows[0])
+    except (sqlite3.Error, OSError) as exc:
+        raise UpstreamError("Market snapshot unavailable or incompatible. Omit archive for live data.") from exc
+
+
+def prices(symbol: str):
+    keys = "dEven priceFirst priceMax priceMin pClosing pDrCotVal priceYesterday qTotTran5J qTotCap zTotTran".split()
+    with _reader(symbol) as (db, inst):
+        rows = db.execute(
+            """SELECT CAST(replace(date,'-','') AS INTEGER), open, high, low, close, last,
+                      yesterday, volume, value, trade_count
+               FROM daily_prices WHERE ins_code=? ORDER BY date""", (inst.ins_code,)
+        )
+        raw = [dict(zip(keys, row, strict=True)) for row in rows]
+    if not raw:
+        raise UpstreamError("No archived price rows for this symbol.")
+    return inst, raw
+
+
+def flow_rows(symbol: str, dates: list[str]):
+    with _reader(symbol) as (db, inst):
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            """SELECT c.ins_code AS insCode, replace(c.date,'-','') AS recDate,
+                      c.buy_i_value, c.buy_n_value, c.sell_i_value, c.sell_n_value, c.buy_i_count, c.sell_i_count,
+                      c.buy_i_volume+c.buy_n_volume AS buys, c.sell_i_volume+c.sell_n_volume AS sells,
+                      p.volume, p.value
+               FROM client_types c LEFT JOIN daily_prices p USING(ins_code,date)
+               WHERE c.ins_code=? AND c.date BETWEEN ? AND ?""", (inst.ins_code, dates[-1], dates[0])
+        )
+        return inst, rows.fetchall()
+
