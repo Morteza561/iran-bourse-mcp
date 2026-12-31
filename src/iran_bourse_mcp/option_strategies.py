@@ -615,29 +615,28 @@ def scan_option_arbitrage(
     min_volume: int = 0,
     underlying_filter: str | None = None,
 ) -> dict[str, Any]:
-    """Scans parsed option rows for near-deadline arbitrage opportunities.
+    """Gross indicative estimates from displayed quotes, with separate closing-price parity diagnostics."""
+    def quoted(leg, side):
+        return ((leg.get(side) or 0) > 0 and (leg.get(side + "_qty") or 0) > 0
+                and (leg.get("volume") or 0) >= min_volume)
 
-    Detects:
-    1. Below Intrinsic Arbitrage: In-the-money options whose ask price is lower than intrinsic value.
-    2. Box Spread Synthetic Loan Arbitrage: 4-leg combos delivering risk-free annualized yield above min_yield_pct.
-    3. Put-Call Parity Deviations: Reversal/conversion opportunities where parity difference is abnormal.
-    """
     below_intrinsic: list[dict[str, Any]] = []
     box_spreads: list[dict[str, Any]] = []
     parity_discrepancies: list[dict[str, Any]] = []
 
     # Group by (underlying, expiry)
-    grouped: dict[tuple[str, int], list[dict]] = {}
+    grouped: dict[tuple[str, int, int, int], list[dict]] = {}
     for p in parsed_rows:
         if underlying_filter and underlying_filter not in (p["ua_name"], p["ua_code"]):
             continue
         days = p.get("days", 0)
-        if days > max_days:
+        if not days or not 0 < days <= max_days or (p.get("published_size", p.get("size")) or 0) <= 0:
             continue
-        key = (p["ua_name"], p["end"])
+        key = (p["ua_code"], p["end"], days, p["size"])
         grouped.setdefault(key, []).append(p)
 
-    for (ua_name, _end_date), group in grouped.items():
+    for group in grouped.values():
+        ua_name = group[0]["ua_name"]
         first = group[0]
         spot = first["spot"] or first["spot_close"] or first["spot_last"]
         days = first.get("days", 0)
@@ -652,8 +651,8 @@ def scan_option_arbitrage(
             strike = p["strike"]
             # Call side
             c = p["C"]
-            ask_c = c.get("ask") or c.get("close")
-            if ask_c and ask_c > 0 and (c.get("volume", 0) >= min_volume or c.get("ask_qty", 0) > 0):
+            if quoted(c, "ask"):
+                ask_c = c["ask"]
                 intrinsic_c = max(0.0, spot - strike)
                 discount_c = intrinsic_c - ask_c
                 if discount_c > 0:
@@ -666,6 +665,7 @@ def scan_option_arbitrage(
                         "strike": strike,
                         "spot": spot,
                         "ask_price": ask_c,
+                        "displayed_contracts": c["ask_qty"],
                         "intrinsic_value": round(intrinsic_c),
                         "discount_rial": round(discount_c),
                         "discount_pct": round(ret_pct, 2),
@@ -677,8 +677,8 @@ def scan_option_arbitrage(
 
             # Put side
             p_leg = p["P"]
-            ask_p = p_leg.get("ask") or p_leg.get("close")
-            if ask_p and ask_p > 0 and (p_leg.get("volume", 0) >= min_volume or p_leg.get("ask_qty", 0) > 0):
+            if quoted(p_leg, "ask"):
+                ask_p = p_leg["ask"]
                 intrinsic_p = max(0.0, strike - spot)
                 discount_p = intrinsic_p - ask_p
                 if discount_p > 0:
@@ -691,6 +691,7 @@ def scan_option_arbitrage(
                         "strike": strike,
                         "spot": spot,
                         "ask_price": ask_p,
+                        "displayed_contracts": p_leg["ask_qty"],
                         "intrinsic_value": round(intrinsic_p),
                         "discount_rial": round(discount_p),
                         "discount_pct": round(ret_pct, 2),
@@ -701,9 +702,7 @@ def scan_option_arbitrage(
                     })
 
         # 2. Box Spread Arbitrage (strike pairs K1 < K2)
-        valid_strikes = [p for p in group if (p["C"].get("close") or p["C"].get("ask")) and (p["P"].get("close") or p["P"].get("ask"))]
-        valid_strikes.sort(key=lambda x: x["strike"])
-
+        valid_strikes = sorted(group, key=lambda x: x["strike"])
         for i in range(len(valid_strikes)):
             for j in range(i + 1, min(i + 4, len(valid_strikes))):  # inspect adjacent 3 strikes
                 p1, p2 = valid_strikes[i], valid_strikes[j]
@@ -712,14 +711,10 @@ def scan_option_arbitrage(
                     continue
 
                 # Long Call K1, Short Call K2, Long Put K2, Short Put K1
-                c1_price = p1["C"].get("ask") or p1["C"].get("close")
-                c2_price = p2["C"].get("bid") or p2["C"].get("close")
-                p2_price = p2["P"].get("ask") or p2["P"].get("close")
-                p1_price = p1["P"].get("bid") or p1["P"].get("close")
-
-                if not (c1_price and c2_price and p2_price and p1_price):
+                legs = [(p1["C"], "ask"), (p2["C"], "bid"), (p2["P"], "ask"), (p1["P"], "bid")]
+                if not all(quoted(leg, side) for leg, side in legs):
                     continue
-
+                c1_price, c2_price, p2_price, p1_price = (leg[side] for leg, side in legs)
                 cost_per_unit = (c1_price - c2_price) + (p2_price - p1_price)
                 terminal_value = k2 - k1
 
@@ -732,6 +727,8 @@ def scan_option_arbitrage(
                         box_spreads.append({
                             "underlying": ua_name,
                             "strikes": [k1, k2],
+                            "contract_size": size,
+                            "displayed_contracts": min(leg[side + "_qty"] for leg, side in legs),
                             "terminal_value_rial": terminal_value,
                             "entry_cost_rial": round(cost_per_unit),
                             "profit_per_unit_rial": round(profit_per_unit),
@@ -752,7 +749,8 @@ def scan_option_arbitrage(
             k = p["strike"]
             c_close = p["C"].get("close")
             p_close = p["P"].get("close")
-            if c_close and p_close and spot:
+            if c_close and p_close and p.get("spot_close") and all((p[x].get("volume") or 0) >= min_volume for x in ("C", "P")):
+                spot = p["spot_close"]
                 actual_spread = c_close - p_close
                 theoretical_spread = spot - k * df
                 deviation = actual_spread - theoretical_spread
@@ -786,5 +784,5 @@ def scan_option_arbitrage(
         "below_intrinsic_opportunities": below_intrinsic[:25],
         "box_spread_opportunities": box_spreads[:25],
         "parity_discrepancies": parity_discrepancies[:25],
-        "note": "Derived arbitrage opportunities based on live or closing market quotes. All numbers are estimates and subject to execution slippage and broker commission.",
+        "note": "Gross Rial estimates. Positive days and reported size required. Boxes use displayed sides within three strikes. Intrinsic uses reference spot. Parity is close-only. Quote age, fills, settlement and eligibility unverified. Fees, dividends and slippage excluded.",
     }

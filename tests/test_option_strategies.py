@@ -230,3 +230,15 @@ def test_greeks_are_withheld_when_there_is_no_implied_volatility():
 def test_svg_text_is_escaped():
     svg = opt.generate_svg_payoff("custom", "<script>x</script>", [{"spot": 1, "profit_rial": 0}, {"spot": 2, "profit_rial": 5}], 1, [], 5, 0)
     assert "<script>" not in svg and "&lt;script&gt;" in svg
+
+
+def test_boxes_require_each_side_and_matching_terms():
+    leg = dict(symbol="x", ask=15, bid=10, ask_qty=5, bid_qty=3, volume=10, close=12)
+    low = dict(ua_code="1", ua_name="X", end=20270101, days=8, size=1000, strike=80,
+               spot=100, spot_close=100, C=leg, P=leg)
+    high = dict(low, strike=120, P=dict(leg, ask_qty=2))
+    assert opt.scan_option_arbitrage([low, high])["box_spread_opportunities"][0]["displayed_contracts"] == 2
+    for change in (dict(days=0), dict(size=1), dict(P=dict(leg, ask_qty=0)), dict(C=dict(leg, bid=None))):
+        assert not opt.scan_option_arbitrage([low, dict(high, **change)])["total_box_spreads"]
+    assert not opt.scan_option_arbitrage([low, high], min_volume=11)["total_box_spreads"]
+    assert not opt.scan_option_arbitrage([dict(low, C=dict(leg, ask=None))])["total_below_intrinsic"]

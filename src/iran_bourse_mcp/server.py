@@ -641,7 +641,7 @@ async def option_arbitrage(
     min_volume: Annotated[int, Field(ge=0, description="Minimum traded volume today (default 0 to also inspect quoted order book)")] = 0,
     market: Market = None,
 ) -> dict:
-    """Near-deadline option arbitrage scanner (اسکنر آربیتراژ اختیار معامله): scans for risk-free or mispriced arbitrage opportunities in contracts approaching expiry. Detects: (1) Below Intrinsic Value Arbitrage (خرید زیر ارزش ذاتی) where deep ITM options trade below exercise value; (2) Box Spread Synthetic Loan Arbitrage (باکس اسپرد) delivering risk-free annualized yield above the Akhza benchmark; (3) Put-Call Parity Deviations (انحراف از برابری کال و پوت). Returns ranked opportunities sorted by annualized yield and profit in Rial."""
+    """اسکن اختیار معامله. Indicative gross Rial estimates using displayed asks and four-sided boxes, positive days only. Closing parity is diagnostic. Execution, quote age and settlement unverified."""
     return await svc().option_arbitrage(underlying, max_days, min_yield_pct, risk_free_rate, min_volume, market)
 
 

@@ -251,6 +251,7 @@ def _parse_option_row(raw: dict) -> dict | None:
         "end": end,
         "days": _i(raw.get("remainedDay")),
         "size": _i(raw.get("contractSize")) or 1000,
+        "published_size": _i(raw.get("contractSize")),
         "spot": close or last,  # the exchange's ITM/OTM flag uses the underlying's closing price
         "spot_close": close,
         "spot_last": last,
