@@ -73,6 +73,9 @@ def test_merge(db):
     with pytest.raises(sqlite3.IntegrityError):
         write(BAR, CLIENT)
     assert db.execute("SELECT value FROM daily_prices").fetchall() == [(111,)]
+    assert db.execute("SELECT dataset FROM archive_revisions ORDER BY dataset").fetchall() == [
+        ("client_types",), ("daily_prices",)
+    ]
 
 
 async def test_resume_and_cooldown(db, monkeypatch):
@@ -89,8 +92,10 @@ async def test_resume_and_cooldown(db, monkeypatch):
         await sync.batch(db, api, day)
     await sync.batch(db, api, day)
     assert db.execute("SELECT attempts FROM sync_queue").fetchone() == (1,)
+    assert db.execute("SELECT status FROM archive_checks").fetchone() == ("incomplete",)
     db.execute("UPDATE sync_queue SET retry=0")
     await sync.batch(db, api, day)
     await sync.batch(db, api, day)
     assert db.execute("SELECT buy_i_value FROM client_types").fetchall() == [(22,)]
     assert api.daily_prices.await_count == 3 and api.market_watch_all.await_count == 1
+    assert db.execute("SELECT status FROM archive_checks").fetchone() == ("checked",)

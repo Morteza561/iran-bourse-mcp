@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -70,6 +71,7 @@ def _reader(symbol: str):
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
             key = match_key(symbol)
             if not key:
                 raise UpstreamError("Provide a symbol or insCode")
@@ -77,7 +79,11 @@ def _reader(symbol: str):
             if key.isdecimal():
                 rows = db.execute(query + " WHERE ins_code=?", (key,)).fetchall()
             else:
-                rows = [r for r in db.execute(query) if match_key(r[1]) == key]
+                aliases = set()
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='symbol_observations'").fetchone():
+                    aliases = {c for c, s in db.execute("SELECT ins_code,symbol FROM symbol_observations")
+                               if match_key(s) == key}
+                rows = [r for r in db.execute(query) if r[0] in aliases or match_key(r[1]) == key]
             if len(rows) != 1:
                 raise UpstreamError("Missing or ambiguous snapshot symbol. Use an exact insCode.")
             yield db, Instrument(*rows[0])
@@ -110,4 +116,18 @@ def flow_rows(symbol: str, dates: list[str]):
                FROM client_types c LEFT JOIN daily_prices p USING(ins_code,date)
                WHERE c.ins_code=? AND c.date BETWEEN ? AND ?""", (inst.ins_code, dates[-1], dates[0])
         )
-        return inst, rows.fetchall()
+        records = rows.fetchall()
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        check = {"status": "untracked"}
+        if "archive_checks" in tables:
+            row = db.execute("SELECT target,checked_utc,status,gaps FROM archive_checks WHERE ins_code=?",
+                             (inst.ins_code,)).fetchone()
+            if row:
+                check = dict(row)
+                check["gaps"] = [d for d in json.loads(check["gaps"]) if d in dates]
+                check["behind_request"] = check["target"] < dates[0]
+        if "archive_revisions" in tables:
+            check["revised_dates"] = [r[0] for r in db.execute(
+                "SELECT DISTINCT date FROM archive_revisions WHERE ins_code=? AND date BETWEEN ? AND ? ORDER BY date DESC",
+                (inst.ins_code, dates[-1], dates[0])) if r[0] in dates]
+        return inst, records, check

@@ -169,12 +169,79 @@ def replay(snapshot, archive, weights=None):
         yield result
 
 
+def evaluate(rows, prices, buy_bps=0.0, sell_bps=0.0):
+    """Compare review flags with the price/liquidity-eligible cohort at equal weights."""
+    import datetime as dt
+    from statistics import fmean
+
+    if not all(0 <= b < 10000 for b in (buy_bps, sell_bps)):
+        raise ValueError("Invalid costs in basis points")
+    by_id = {v["id"]: v for v in prices}
+    periods = {(v["entry_date"], v["exit_date"]) for v in prices}
+    if len(by_id) != len(prices) or len(periods) != 1 or by_id.keys() - {x["id"] for x in rows}:
+        raise ValueError("Invalid cohort")
+    entry, exit_day = next(iter(periods))
+    for x in rows:
+        if (
+            not dt.date.fromisoformat(x["date"])
+            < dt.date.fromisoformat(entry)
+            <= dt.date.fromisoformat(exit_day)
+        ):
+            raise ValueError("Lookahead")
+        x.update(forward_return_pct=None, estimated_net_return_pct=None, forward_status="missing")
+        v = by_id.get(x["id"])
+        if not v:
+            continue
+        flags = [v.get(k, "unknown") for k in ("entry_tradable", "exit_tradable")]
+        if any(f not in ("0", "1", "unknown") for f in flags):
+            raise ValueError("Use 0 or 1 for tradability")
+        if "0" in flags:
+            x["forward_status"] = "blocked_entry" if flags[0] == "0" else "blocked_exit"
+            continue
+        if not v.get("adjusted_open") or not v.get("adjusted_close"):
+            continue
+        start, end = float(v["adjusted_open"]), float(v["adjusted_close"])
+        if not (0 < start < float("inf") and 0 <= end < float("inf")):
+            raise ValueError("Bad price")
+        x["forward_return_pct"] = 100 * (end / start - 1)
+        if "unknown" in flags:
+            x["forward_status"] = "unverified_execution"
+            continue
+        x["forward_status"] = "observed"
+        x["estimated_net_return_pct"] = 100 * (
+            end * (1 - sell_bps / 10000) / (start * (1 + buy_bps / 10000)) - 1
+        )
+
+    def cohort(flag):
+        group = [r for r in rows if r.get(flag)]
+        observed = [
+            r["estimated_net_return_pct"] for r in group if r["forward_status"] == "observed"
+        ]
+        return {
+            "eligible": len(group),
+            "observed": len(observed),
+            "excluded": len(group) - len(observed),
+            "estimated_observed_mean_pct": fmean(observed) if observed else None,
+        }
+
+    return {
+        "entry": entry,
+        "exit": exit_day,
+        "buy_bps": buy_bps,
+        "sell_bps": sell_bps,
+        "review": cohort("review_only"),
+        "liquid_baseline": cohort("price_liquidity_pass"),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--weights", type=Path)
+    parser.add_argument("--buy-bps", type=float, default=0)
+    parser.add_argument("--sell-bps", type=float, default=0)
     parser.add_argument(
         "--forward",
         type=Path,
@@ -195,29 +262,11 @@ def main():
         raise ValueError("Unexpected weights")
     rows = list(replay(snapshot, archive, weights))
     if args.forward:
-        import datetime as dt
-
         with args.forward.open(encoding="utf-8-sig") as src:
             prices = list(csv.DictReader(src))
-        by_id = {v["id"]: v for v in prices}
-        if (
-            len(by_id) != len(prices)
-            or len({(v["entry_date"], v["exit_date"]) for v in prices}) != 1
-        ):
-            raise ValueError("Invalid cohort")
-        for x in rows:
-            x["forward_return_pct"] = None
-            if v := by_id.get(x["id"]):
-                if (
-                    not dt.date.fromisoformat(x["date"])
-                    < dt.date.fromisoformat(v["entry_date"])
-                    <= dt.date.fromisoformat(v["exit_date"])
-                ):
-                    raise ValueError("Lookahead")
-                start, end = float(v["adjusted_open"]), float(v["adjusted_close"])
-                if not (0 < start < float("inf") and 0 <= end < float("inf")):
-                    raise ValueError("Bad price")
-                x["forward_return_pct"] = 100 * (end / start - 1)
+        print(json.dumps(evaluate(rows, prices, args.buy_bps, args.sell_bps)))
+    elif args.buy_bps or args.sell_bps:
+        parser.error("Costs require --forward")
     with args.output.open("x", encoding="utf-8-sig", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys(k for x in rows for k in x)))
         writer.writeheader()

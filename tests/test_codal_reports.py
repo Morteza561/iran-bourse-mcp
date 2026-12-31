@@ -212,9 +212,40 @@ def test_side_by_side_balance_sheet_of_an_insurer():
     st = cr.statement(g, "balance", "1405/12/29")
     it = st["items"]
     assert st["layout"] == "insurer" and st["missing"] == ["retained_earnings"]  # not in this cut-down table
+    assert st["checks"]["current"]["balanced"]
+    assert st["sources"]["equity"][0]["part"] == 2
+    assert len(st["sources"]["technical_reserves"]) == 3
     assert it["total_assets"] == {"current": 1028160620, "last_year": 696473672}  # the year-end column
     assert it["total_liabilities"]["current"] == 797891449 and it["equity"]["current"] == 230269171
     assert it["technical_reserves"]["current"] == 136095212 + 382014413 + 52984300
+    g["rows"][-1]["values"][0] += 1
+    assert not cr.statement(g, "balance")["checks"]["current"]["balanced"]
+
+
+def test_missing_current_is_not_a_total_loss():
+    income = {"items": {"net_profit": {"previous": 20}, "revenue": {"previous": 30}}}
+    assert cr.ratios(income, {}, {}, 6) == {}
+
+
+async def test_exact_annual_source_only():
+    from unittest.mock import AsyncMock
+
+    from iran_bourse_mcp.service import Bourse
+
+    b = Bourse()
+    b._codal_letters = AsyncMock(return_value=(None, [{"Title": "سال مالی منتهی به 1403/12/29"}]))
+    b._statement_set = AsyncMock()
+    latest = {"report": {"period_end": "1405/06/31"}, "income": {
+        "items": {"revenue": {}, "net_profit": {"last_year": 0}}, "columns": {"last_year": "1404/12/29"}}}
+    await b._fill_last_year("الف", latest, False)
+    b._statement_set.assert_not_called()
+    b._codal_letters.return_value = (None, [{"Title": "سال مالی منتهی به 1404/12/29"}])
+    b._statement_set.return_value = {"letter": {"tracing_no": 1}, "income": {"items": {
+        "revenue": {"current": 50}, "net_profit": {"current": 20}}},
+        "report": {"period_end": "1404/12/29", "period_months": 12}}
+    await b._fill_last_year("الف", latest, False)
+    assert latest["income"]["items"] == {"revenue": {"last_year": 50}, "net_profit": {"last_year": 0}}
+    assert latest["income"]["last_year_from"]["tracing_no"] == 1
 
 
 def test_insurer_income_items_and_loss_ratio():

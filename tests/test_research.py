@@ -52,3 +52,18 @@ def test_partial():
     with pytest.raises(ValueError):
         bounds({}, {"bad": -1})
     assert not flow_archive.summarize([{"value_rial": None}] * 5)
+
+
+def test_forward_cohort():
+    from iran_bourse_mcp.research import evaluate
+
+    rows = [dict(id=i, date="2026-12-28", price_liquidity_pass=True, review_only=i < 2) for i in range(4)]
+    p = dict(id=0, entry_date="2026-12-29", exit_date="2026-12-30", adjusted_open="100", adjusted_close="110")
+    v = dict(p, entry_tradable="1", exit_tradable="1")
+    summary = evaluate(rows, [v, dict(v, id=1, exit_tradable="0"), dict(p, id=2)], 10, 20)
+    assert summary["review"]["observed"] == 1 and summary["liquid_baseline"]["excluded"] == 3
+    assert rows[0]["estimated_net_return_pct"] == pytest.approx((1.1 * .998 / 1.001 - 1) * 100)
+    assert [r["forward_status"] for r in rows] == ["observed", "blocked_exit", "unverified_execution", "missing"]
+    for prices in ([p, p], [dict(p, entry_date="2026-12-28")], [dict(p, adjusted_close="nan")]):
+        with pytest.raises(ValueError):
+            evaluate(rows, prices)

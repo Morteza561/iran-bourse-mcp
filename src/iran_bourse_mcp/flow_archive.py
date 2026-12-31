@@ -118,7 +118,7 @@ def _result(code, dates, data):
 
 
 def _offline(symbol, dates):
-    inst, rows = snapshot.flow_rows(symbol, dates)
+    inst, rows, check = snapshot.flow_rows(symbol, dates)
     data = {}
     rejected = []
     for row in rows:
@@ -131,16 +131,21 @@ def _offline(symbol, dates):
             continue
         data[item["date"]] = item
     result = _result(inst.ins_code, dates, data)
+    result["archive_check"] = check
     result["rejected"] = [day for day in dates if day.replace("-", "") in rejected]
     return result
 
 
-async def batch(service, symbols, dates, archive=False):
+async def batch(service, symbols, dates, archive=False, compact=False):
     result = []
     for symbol in dict.fromkeys(symbols):
         try:
             if archive:
                 item = await asyncio.to_thread(_offline, symbol, dates)
+                if compact:
+                    daily = item.pop("rows")
+                    item["observations"] = len(daily)
+                    item["latest"] = daily[0] if daily and daily[0]["date"] == dates[0] else None
             else:
                 inst = await service._inst(symbol)
                 item = await history(service.api, inst.ins_code, dates)
@@ -151,4 +156,11 @@ async def batch(service, symbols, dates, archive=False):
         "source": snapshot.SOURCE if archive else "TSETMC ClientType history",
         "basis": "published rial, requested dates newest first",
         "results": result,
+        **({"coverage": {
+            "symbols": len(result),
+            "complete": sum(not r.get("error") and not r.get("missing") for r in result),
+            "errors": sum("error" in r for r in result),
+            "missing_including_rejected": sum(len(r.get("missing", [])) for r in result),
+            "rejected": sum(len(r.get("rejected", [])) for r in result),
+        }} if archive else {}),
     }

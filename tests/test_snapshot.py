@@ -35,5 +35,17 @@ async def test_offline_snapshot(tmp_path, monkeypatch):
     item = (await flow_archive.batch(None, ["11"], dates, archive=True))["results"][0]
     assert item["missing"] == dates[:2] and item["rejected"] == dates[1:2]
     assert item["rows"][0]["net_flow_rial"] == 30 and not item["summary"]
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+        CREATE TABLE symbol_observations(ins_code,symbol);
+        INSERT INTO symbol_observations VALUES ('11','جدید');
+        CREATE TABLE archive_checks(ins_code,target,checked_utc,status,gaps);
+        INSERT INTO archive_checks VALUES ('11','2026-11-25','2026-11-25 16:00','incomplete','["2026-11-25"]');
+        """)
+    bulk = await flow_archive.batch(None, ["جدید","22","ب"], dates, archive=True, compact=True)
+    sample = bulk["results"][0]
+    assert sample["latest"] is None and sample["observations"] == 1 and "rows" not in sample
+    assert sample["archive_check"]["behind_request"] and bulk["coverage"]["errors"] == 1
+    assert bulk["coverage"]["rejected"] == 1 and bulk["coverage"]["complete"] == 0
     with pytest.raises(ValueError):
         snapshot._verify(path, "bad")

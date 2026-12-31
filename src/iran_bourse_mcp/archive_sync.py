@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import os
 import sqlite3
@@ -23,7 +24,29 @@ FLOW = [
 
 
 def _write(db, table, columns, code, rows):
+    if not rows:
+        return 0
     names = ",".join(columns)
+    db.execute("""CREATE TABLE IF NOT EXISTS archive_revisions(
+        ins_code TEXT, date TEXT, dataset TEXT, observed_utc TEXT DEFAULT CURRENT_TIMESTAMP,
+        prior TEXT, revised TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS revision_dates ON archive_revisions(ins_code,date)")
+    previous = db.execute(
+        f"SELECT date,{names} FROM {table} WHERE ins_code=? AND date BETWEEN ? AND ?",
+        (code, min(rows), max(rows)),
+    ).fetchall()
+    for day, *old in previous:
+        if day in rows and old != rows[day]:
+            db.execute(
+                "INSERT INTO archive_revisions(ins_code,date,dataset,prior,revised) VALUES(?,?,?,?,?)",
+                (
+                    code,
+                    day,
+                    table,
+                    json.dumps(dict(zip(columns, old, strict=True))),
+                    json.dumps(dict(zip(columns, rows[day], strict=True))),
+                ),
+            )
     values = ",".join("?" for _ in columns)
     updated = ",".join("excluded." + k for k in columns)
     before = db.total_changes
@@ -68,12 +91,15 @@ def merge(db, code, start, end, bars, clients):
 
 def schedule(db, target, watch, active):
     """Persist progress across restarts. Rotate through suspended and less active instruments."""
-    known = {row[0] for row in db.execute("SELECT ins_code FROM instruments")}
+    known = dict(db.execute("SELECT ins_code,symbol FROM instruments"))
     codes = {str(r["insCode"]) for r in active if r.get("buy_I_Volume") or r.get("buy_N_Volume")}
     turnover = {}
     if not codes or not watch:
         raise ValueError("missing market feed")
     with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS symbol_observations(
+            ins_code TEXT, symbol TEXT, observed_utc TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(ins_code,symbol))""")
         for row in watch:
             code = str(row["insCode"])
             if not code.isascii() or not code.isdigit():
@@ -86,8 +112,13 @@ def schedule(db, target, watch, active):
                     "INSERT OR IGNORE INTO instruments(ins_code,symbol,name,flow) VALUES(?,?,?,?)",
                     (code, row["lva"], row["lvc"], row.get("flow")),
                 )
-                known.add(code)
-        codes &= known
+                known[code] = row["lva"]
+            if code in known and row.get("lva") and known[code] != row["lva"]:
+                db.execute(
+                    "INSERT OR IGNORE INTO symbol_observations(ins_code,symbol) VALUES(?,?)",
+                    (code, row["lva"]),
+                )
+        codes &= known.keys()
         if not codes:
             raise ValueError("no matching market instruments")
         extra = db.execute(
@@ -107,6 +138,9 @@ def schedule(db, target, watch, active):
 
 
 async def batch(db, api, target):
+    db.execute("""CREATE TABLE IF NOT EXISTS archive_checks(
+        ins_code TEXT PRIMARY KEY, target TEXT, checked_utc TEXT DEFAULT CURRENT_TIMESTAMP,
+        status TEXT, gaps TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS sync_queue(
         ins_code TEXT PRIMARY KEY, target TEXT, priority INTEGER, attempts INTEGER DEFAULT 0,
         since TEXT DEFAULT '2026-11-25', retry INTEGER DEFAULT 0)""")
@@ -124,6 +158,7 @@ async def batch(db, api, target):
     for code, since, priority in queue:
         start = dt.date.fromisoformat(since) - dt.timedelta(days=7)
         days = (target - start).days
+        status = "checked"
         try:
             await asyncio.sleep(2)
             bars = await api.daily_prices(code, 0 if days > 180 else max(days + 5, 10))
@@ -137,6 +172,7 @@ async def batch(db, api, target):
             ):
                 gaps.append(end)
             if gaps:
+                status = "incomplete"
                 log.warning("archive incomplete code=%s first=%s gaps=%d", code, gaps[0], len(gaps))
         except (UpstreamError, KeyError, TypeError, ValueError, OverflowError) as exc:
             log.warning(
@@ -148,8 +184,13 @@ async def batch(db, api, target):
             if getattr(exc, "status", None) in (403, 429):
                 raise
             gaps = [since]
+            status = "failed"
         failures += bool(gaps)
         with db:
+            db.execute(
+                "INSERT OR REPLACE INTO archive_checks(ins_code,target,status,gaps) VALUES(?,?,?,?)",
+                (code, end, status, json.dumps(gaps if status != "failed" else [])),
+            )
             db.execute(
                 """UPDATE sync_queue SET since=?,attempts=CASE WHEN ? THEN attempts+1 ELSE 3 END,
                           retry=? WHERE ins_code=?""",

@@ -133,8 +133,39 @@ def disclosure(html: str, tracing_no: int | None = None) -> dict | None:
         raise ValueError("empty disclosure")
     return {"text": "\n".join(filter(None, lines)), "disclosure": {
         "form_code": form.get("SelectedFormCode"), "fields": items, "references": refs,
+        "issuer": tidy(header.get("CompanySymbol")), "published_date": tidy(header.get("PublishDate")),
+        "correction_reason": label(html, "ucNavigateToNextPrevLetter_lblCorrectionDesc"),
         "source": "clientDataSource", "attachments_read": False,
     }}
+
+
+def compare_disclosures(previous: dict, current: dict) -> dict:
+    """Compare only stable field identifiers within the same issuer and form."""
+    old, new = previous.get("disclosure") or {}, current["disclosure"]
+    before = previous.get("published") or old.get("published_date")
+    after = current.get("published") or new.get("published_date")
+    out = {"previous_tracing_no": previous["tracing_no"], "previous_published": before,
+           "current_published": after, "attachments_compared": False,
+           "note": "Check the correction reason and both sets of attachments even if fields match."}
+    if not old.get("issuer") or key(old["issuer"]) != key(new.get("issuer") or ""):
+        return {**out, "status": "unverified_issuer"}
+    if before and after and before[:10] > after[:10]:
+        return {**out, "status": "invalid_chronology"}
+    if not old.get("form_code") or old["form_code"] != new.get("form_code"):
+        return {**out, "status": "different_forms", "previous_form": old.get("form_code")}
+    maps = []
+    for form in (old, new):
+        fields = {}
+        for field in form["fields"]:
+            ident = (field["parent"], field["code"])
+            if field["code"] is None or ident in fields:
+                return {**out, "status": "ambiguous_fields"}
+            fields[ident] = field
+        maps.append(fields)
+    left, right = maps
+    changes = [{"before": left.get(k), "after": right.get(k)} for k in dict.fromkeys([*left, *right])
+               if left.get(k) != right.get(k)]
+    return {**out, "status": "compared", "changes": changes, "changed_fields": len(changes)}
 
 
 def attachment_list(html: str) -> list[dict]:
@@ -470,7 +501,8 @@ def statement(g: dict, kind: str, fiscal_year_end: str | None = None) -> dict:
     parts = halves(g)
     roles = _columns_roles(parts[0]["columns"], fiscal_year_end)
     items: dict[str, dict] = {}
-    for row in (r for part in parts for r in part["rows"]):
+    sources = {}
+    for side, index, row in ((s, i, r) for s, part in enumerate(parts) for i, r in enumerate(part["rows"], 1)):
         lab = row["label"]
         if not lab:
             continue
@@ -480,13 +512,15 @@ def statement(g: dict, kind: str, fiscal_year_end: str | None = None) -> dict:
             vals = {r: row["values"][i] for r, i in roles.items() if i < len(row["values"]) and isinstance(row["values"][i], (int, float))}
             if not vals:
                 continue
+            sources.setdefault(concept, []).append({"row": index, "label": lab, "part": side + 1})
             if concept in items:
-                items[concept] = {r: items[concept].get(r, 0) + v for r, v in vals.items()}
+                items[concept] = {r: items[concept][r] + v for r, v in vals.items() if r in items[concept]}
             else:
                 items[concept] = vals
     notes = []
     if kind == "income" and "net_profit_per_share" in items and not any((items.get("eps") or {}).values()):
         items["eps"] = dict(items["net_profit_per_share"])  # banks leave «پایه هر سهم» empty or 0 and report the net figure
+        sources["eps"] = sources["net_profit_per_share"]
         notes.append("eps is the report's «سود خالص هر سهم» row: its basic-EPS row is empty or 0.")
     missing = [c for c in concepts if c not in items and c not in OPTIONAL]
     layout = "bank" if BANK_MARKS & set(items) else "insurer" if INSURER_MARKS & set(items) else None
@@ -496,12 +530,21 @@ def statement(g: dict, kind: str, fiscal_year_end: str | None = None) -> dict:
         missing = [c for c in missing if c != "cost_of_revenue"]  # premiums less claims and insurance costs: no single cost line
     out = {
         "items": items,
+        "sources": sources, "table_code": g.get("code"),
         "columns": {r: parts[0]["columns"][i] for r, i in roles.items()},
         "unit": g.get("unit_note"),
         "missing": missing,
     }
     if layout:
         out["layout"] = layout
+    if kind == "balance":
+        checks = {}
+        for role in roles:
+            assets, debts, equity = (items.get(k, {}).get(role) for k in ("total_assets", "total_liabilities", "equity"))
+            if None not in (assets, debts, equity):
+                delta = assets - debts - equity
+                checks[role] = {"balanced": delta == 0, "assets_less_liabilities_and_equity": delta}
+        out["checks"] = checks
     if notes:
         out["notes"] = notes
     return out
@@ -537,12 +580,15 @@ def ratios(income: dict, balance: dict, cash: dict, period_months: int | None) -
     eq, ta = cur(bal, "equity"), cur(bal, "total_assets")
     debt = sum(x for x in (cur(bal, "borrowings_current"), cur(bal, "borrowings_long_term")) if x)
     ocf, capex = cur(cf, "operating_cash_flow"), cur(cf, "capex")
+    prev_rev = inc.get("revenue", {}).get("previous")
+    prev_profit = inc.get("net_profit", {}).get("previous")
     out = {
         "gross_margin_pct": _pct(cur(inc, "gross_profit"), rev),
         "operating_margin_pct": _pct(cur(inc, "operating_profit"), rev),
         "net_margin_pct": _pct(ni, rev),
-        "revenue_growth_pct": _pct((cur(inc, "revenue") or 0) - ((inc.get("revenue") or {}).get("previous") or 0), (inc.get("revenue") or {}).get("previous")) if (inc.get("revenue") or {}).get("previous") else None,
-        "net_profit_growth_pct": _pct((ni or 0) - ((inc.get("net_profit") or {}).get("previous") or 0), abs((inc.get("net_profit") or {}).get("previous") or 0)) if (inc.get("net_profit") or {}).get("previous") else None,
+        "revenue_growth_pct": _pct(rev - prev_rev, prev_rev) if rev is not None and prev_rev else None,
+        "net_profit_growth_pct": _pct(ni - prev_profit, abs(prev_profit)) if ni is not None and prev_profit else None,
+        "operating_cash_to_profit_pct": _pct(ocf, ni) if ni and ni > 0 else None,
         "roe_ttm_pct": _pct(ni_ttm, eq),
         "roa_ttm_pct": _pct(ni_ttm, ta),
         "current_ratio": round(_div(cur(bal, "current_assets"), cur(bal, "current_liabilities")), 2) if _div(cur(bal, "current_assets"), cur(bal, "current_liabilities")) is not None else None,

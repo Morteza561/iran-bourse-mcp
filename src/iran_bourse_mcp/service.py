@@ -1724,6 +1724,7 @@ class Bourse:
         letter_type: int = -1,
         limit: int = 20,
         page: int = 1,
+        since_tracing_no: int | None = None,
     ) -> dict:
         params: dict[str, Any] = {"Category": category, "LetterType": letter_type, "PageNumber": max(1, page)}
         if symbol:
@@ -1736,6 +1737,7 @@ class Bourse:
                 params[key] = f"{jy:04d}/{jm:02d}/{jd:02d}"
         wanted = _clamp(limit, 1, 100)
         needle = match_key(title_contains) if title_contains else None
+        found = False
         letters: list[dict] = []
         scanned = pages_read = 0
         current, total_pages, total = params["PageNumber"], None, None
@@ -1747,9 +1749,15 @@ class Bourse:
             page_letters = [shape.shape_codal_letter(r, CODAL_SITE) for r in data.get("Letters", [])]
             scanned += len(page_letters)
             pages_read += 1
+            if since_tracing_no is not None:
+                for pos, entry in enumerate(page_letters):
+                    if entry["tracing_no"] == since_tracing_no:
+                        page_letters = page_letters[:pos]
+                        found = True
+                        break
             letters += [r for r in page_letters if needle is None or needle in match_key(r["title"])]
             exhausted = not page_letters or bool(total_pages and current >= total_pages)
-            if needle is None or len(letters) >= wanted or exhausted or pages_read >= CODAL_SCAN_PAGES:
+            if since_tracing_no is not None or needle is None or len(letters) >= wanted or exhausted or pages_read >= CODAL_SCAN_PAGES:
                 break
             current += 1
         out: dict[str, Any] = {
@@ -1761,7 +1769,14 @@ class Bourse:
             "filings": letters[:wanted],
             "note": "published/sent are Jalali timestamps as shown on Codal. Pass 'page' to read older filings.",
         }
-        if needle:
+        if since_tracing_no is not None:
+            if len(letters) > wanted:
+                raise InputError(f"Incremental page has {len(letters)} matches. Increase limit to avoid skipping results.")
+            out.pop("total_matches", None)
+            out["checkpoint"] = {"found": found, "next_page": None if exhausted or found else current + 1,
+                                 "complete": found}
+            out["note"] = "One source page. Keep filters fixed and deduplicate by tracing_no. Advance the checkpoint only after finding it. If absent at the end, recheck the full interval."
+        elif needle:
             out["title_filter"] = {"scanned_filings": scanned, "scanned_pages": pages_read, "next_page": None if exhausted else current + 1}
         return {k: v for k, v in out.items() if v is not None}
 
@@ -1843,6 +1858,28 @@ class Bourse:
                                          extracted.get("text_method", "disabled"), len(extracted.get("text") or ""))
         return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages, **extracted}, image
 
+    async def search_attachment(self, tracing_no: int, index: int, page: int, query: str):
+        """Return the first matching page and image, or an explicit continuation."""
+        needle = match_key(query)
+        if not needle or not index:
+            raise InputError("Choose a PDF index and a non-empty search phrase.")
+        checked = []
+        deadline = time.monotonic() + 12
+        for num in range(page, page + 3):
+            item, image = await self.codal_attachment(tracing_no, index, num)
+            if image is None:
+                raise InputError("No readable PDF for this filing.")
+            checked.append({"page": num, "text_method": item["text_method"],
+                            "is_ocr": item["is_ocr"], "truncated": item["truncated"]})
+            match = needle in match_key(" ".join((item.get("text") or "").split()))
+            next_page = num + 1 if num < item["pages"] else None
+            if match or not next_page or time.monotonic() >= deadline:
+                break
+        result = item if match else {"tracing_no": tracing_no, "file": item["file"], "pages": item["pages"]}
+        result["search"] = {"matched_page": num if match else None, "checked": checked, "next_page": next_page,
+                            "note": "Search may miss scanned, truncated or unavailable text. Review important pages visually."}
+        return result, image if match else None
+
     async def codal_batch(self, traces: list[int]) -> dict:
         """Read sequentially under the existing rate limiter. Return partial work before the proxy timeout."""
         if not 1 <= len(traces) <= 5 or any(n <= 0 for n in traces):
@@ -1889,21 +1926,52 @@ class Bourse:
         return {"results": results, "retry": retry + pending, "stopped": stopped,
                 "note": "Main text only. Use single codal_letter for excerpts/tables and codal_attachment for supporting files. Retry pending numbers after cooldown."}
 
-    async def codal_letter(self, tracing_no: int, sheet: int | None = None) -> dict:
-        row = await self._codal_row(tracing_no)
+    async def codal_letter(self, tracing_no: int, sheet: int | None = None, page_url: str | None = None,
+                           compare_previous: bool = False) -> dict:
+        if page_url is not None:
+            match = re.fullmatch(
+                r"https://(?:www\.)?codal\.ir(/Reports/Decision\.aspx\?LetterSerial="
+                r"(?:[a-zA-Z0-9+/=]|%(?:2[bBfF]|3[dD])){12,96}&rt=-?[0-9]{1,6}&let=-?[0-9]{1,6}"
+                r"&ct=-?[0-9]{1,6}&ft=-?[0-9]{1,6})", page_url)
+            if not match or tracing_no <= 0:
+                raise InputError("Supply the original HTTPS Codal Decision.aspx page link and tracking number.")
+            row = {"TracingNo": tracing_no, "Url": match[1], "HasHtml": True}
+        else:
+            row = await self._codal_row(tracing_no)
         out: dict[str, Any] = shape.shape_codal_letter(row, CODAL_SITE)
         url = row.get("Url") or ""
         if not (row.get("HasHtml") and "Decision.aspx" in url):
             out["note"] = ("No HTML report. Use codal_attachment to inspect the supporting files."
                            if row.get("HasAttachment") else "This letter has no readable page on Codal; use its PDF or Excel link.")
             return out
-        html = await self.api.codal_page(url, sheet, tracing_no=tracing_no)
+        if page_url is not None:
+            full = "https://www.codal.ir" + url + (f"&sheetId={int(sheet)}" if sheet is not None else "")
+            html = await self.api._codal_fetch(full, tracing_no, direct=True)
+            out = {"tracing_no": tracing_no, "links": {"page": full}, "lookup": "verified_page",
+                   "listing_metadata_available": False}
+        else:
+            html = await self.api.codal_page(url, sheet, tracing_no=tracing_no)
+        if sheet is not None and cr.selected_sheet(html) not in (None, sheet):
+            raise UpstreamError("Codal returned a different sheet")
         ds = cr.datasource(html)
         if ds is None:
             form = cr.disclosure(html, tracing_no)
             if form:
                 out.update(form)
-                if out["has"]["attachment"]:
+                if compare_previous:
+                    refs = form["disclosure"]["references"]
+                    prior = refs.get("amends") or refs.get("previous_tracing_no")
+                    out["comparison"] = {"status": "no_previous_reference"}
+                    if prior and prior > 0 and prior != tracing_no:
+                        link = re.search(r'hlPrevVersion"[^>]*href="(Decision\.aspx\?[^"]+)"', html)
+                        saved = "https://codal.ir/Reports/" + link[1].replace("&amp;", "&") if link and refs.get("amends") else None
+                        try:
+                            previous = await self.codal_letter(prior, page_url=saved)
+                            out["comparison"] = cr.compare_disclosures(previous, out)
+                        except (UpstreamError, InputError) as exc:
+                            out["comparison"] = {"status": "previous_unavailable", "previous_tracing_no": prior,
+                                                 "http_status": getattr(exc, "status", None)}
+                if page_url is not None or out["has"]["attachment"]:
                     out["note"] = "Read supporting files separately with codal_attachment. Check references for amendments."
                 return out
             out["text"], truncated = cr.visible_text(html)
@@ -1929,6 +1997,8 @@ class Bourse:
             name = next((o["name"] for o in out["sheets"] if o["sheet"] == out["sheet"]), "")
             kind = next((k for k in ("income", "balance", "cashflow") if cr.pick_sheet([{"sheet": 0, "name": name}], k, "تلفیقی" in cr.key(name)) == 0), None)
             if kind:
+                out["report"]["filing_consolidated"] = out["report"]["consolidated"]
+                out["report"]["consolidated"] = "تلفیقی" in cr.key(name)
                 out["key_items"] = cr.statement(tables[0], kind, out["report"].get("fiscal_year_end"))
         if out["sheets"] and len(out["sheets"]) > 1:
             out["note"] = "This page shows one sheet; call again with sheet=<id from sheets> for another (balance sheet, cash flow, notes...)."
@@ -1988,6 +2058,13 @@ class Bourse:
                 continue
             html = first if sid == shown else await self.api.codal_page(row["Url"], sid)
             ds = cr.datasource(html)
+            if ds:
+                meta = cr.meta(ds)
+                if row.get("TracingNo") and meta["tracing_no"] and str(row["TracingNo"]) != str(meta["tracing_no"]):
+                    raise UpstreamError("Statement filing identity mismatch")
+                if any(expected and meta[k] and str(meta[k]) != str(expected) for k, expected in (
+                    ("period_end", row.get("_end")), ("period_months", row.get("_months")))):
+                    raise UpstreamError("Statement period mismatch")
             if ds and out["report"] is None:
                 out["report"] = cr.meta(ds)
                 out["report"]["consolidated"] = row.get("_consolidated", False)
@@ -1997,32 +2074,44 @@ class Bourse:
             fy_end = (out["report"] or {}).get("fiscal_year_end")
             out[kind] = cr.statement(tables[0], kind, fy_end) if tables else {"available": False}
             out[kind]["sheet"] = sid
+            if not out[kind].get("items"):
+                logging.getLogger(__name__).warning("statement trace=%s sheet=%s kind=%s no recognized items",
+                                                    row.get("TracingNo"), sid, kind)
         if out["report"] is None:
             raise UpstreamError(f"Codal letter {row.get('TracingNo')} has no structured statements")
         return out
 
     async def _fill_last_year(self, symbol: str, latest: dict, consolidated: bool) -> None:
-        """Interim reports of some templates (banks) leave the last-full-year column empty or 0; take it from that year's annual report."""
+        """Fill absent annual comparatives only from the exact published year. Preserve explicit zeros."""
         items = (latest.get("income") or {}).get("items") or {}
-        if not any(c in items and not items[c].get("last_year") for c in ("revenue", "net_profit")):
+        if not any(c in items and items[c].get("last_year") is None for c in ("revenue", "net_profit")):
             return
         col = ((latest.get("income") or {}).get("columns") or {}).get("last_year") or ""
         found = re.search(r"\d{4}/\d{2}/\d{2}", col)
+        if not found or found[0] >= (latest["report"].get("period_end") or ""):
+            return
         try:
             _, rows = await self._codal_letters(symbol, CODAL_STATEMENTS, length=12)
             annual = [r for r in self._latest_per_period(rows, consolidated) if r["_months"] == 12]
-            if found:
-                annual = [r for r in annual if r["_end"] == found[0]] or annual
+            annual = [r for r in annual if r["_end"] == found[0]]
             for r in annual[:2]:
                 st = await self._statement_set(r, ("income",))
                 if "زیرمجموعه" in (st["report"].get("report") or ""):
                     continue
                 year = (st.get("income") or {}).get("items") or {}
+                if st["report"].get("period_end") != found[0] or st["report"].get("period_months") != 12:
+                    continue
+                if st["income"].get("unit") != latest["income"].get("unit"):
+                    continue
+                filled = {}
                 for concept, vals in items.items():
                     full = (year.get(concept) or {}).get("current")
-                    if full is not None and not vals.get("last_year"):
+                    if full is not None and vals.get("last_year") is None:
                         vals["last_year"] = full
-                latest["income"]["last_year_from"] = {"tracing_no": st["letter"]["tracing_no"], "period_end": st["report"].get("period_end")}
+                        filled[concept] = st["income"].get("sources", {}).get(concept)
+                if filled:
+                    latest["income"]["last_year_from"] = {"tracing_no": st["letter"]["tracing_no"],
+                        "period_end": found[0], "sheet": st["income"].get("sheet"), "sources": filled}
                 return
         except (UpstreamError, InputError):
             return

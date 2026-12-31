@@ -406,7 +406,7 @@ exchange's adjusted daily closing prices, not published by the exchange.
 
 ### `real_legal_flow`
 
-Real/legal flow. For exact published rial totals, power and 3/5/10/20-session ratios pass up to 5 symbols plus sessions (overrides days). Missing dates stop rolling calculations. Single symbol without sessions returns live estimates plus history.
+Real/legal flow. For published rial totals, power and 3/5/10/20-session ratios pass up to 5 symbols plus sessions (up to 100 with archive and compact). Missing dates stop rolling calculations. Single symbol without sessions returns live estimates plus history.
 
 | parameter | type | description |
 |---|---|---|
@@ -414,6 +414,7 @@ Real/legal flow. For exact published rial totals, power and 3/5/10/20-session ra
 | `days` | integer | How many past trading days of history to add (0 = latest session only) (max 90) (default `10`) |
 | `sessions` | array | For batch mode supply 1-21 consecutive exchange sessions YYYY-MM-DD newest first. Include today only after publication. |
 | `archive` | boolean | Offline Tehran Stocks only. Requires sessions. Missing or inconsistent rows stop rolling metrics. (default `False`) |
+| `compact` | boolean | With archive=true, screen up to 100 instruments per call. Return latest requested day, rolling metrics, gaps and check times without daily rows. Prefer insCodes. (default `False`) |
 
 ### `shareholders`
 
@@ -513,6 +514,7 @@ Search Codal disclosures (کدال): title, publish time, tracing number and lin
 | `letter_type` | integer | Codal letter type id, -1 for all (default `-1`) |
 | `limit` | integer | Maximum rows to return (1-100); the server rejects larger values (default `20`) |
 | `page` | integer |  (default `1`) |
+| `since_tracing_no` | integer | Optional previously seen filing. Return one page of newer entries in listing order. Use limit=100 and follow checkpoint.next_page until found. |
 
 ### `codal_letter`
 
@@ -522,6 +524,8 @@ Read the CONTENT of any Codal letter (متن و جدول‌های اطلاعیه
 |---|---|---|
 | `tracing_no`* | integer/array | Tracking number from codal_filings, or 1-5 numbers for compact sequential reads with retry list |
 | `sheet` | integer | Sheet id from the 'sheets' list of a previous call (e.g. the balance sheet or cash flow of a statement); omit for the first sheet |
+| `page_url` | string | Optional original HTTPS Codal Decision.aspx link from links.page for one filing. Skips search and requires embedded tracking identity. Listing and attachment metadata unavailable. |
+| `compare_previous` | boolean | For one material disclosure, compare fields with its immediate amendment predecessor or referenced filing. Check correction_reason and original attachments separately. (default `False`) |
 
 ### `codal_attachment`
 
@@ -533,6 +537,7 @@ List official Codal attachments (پیوست‌های اطلاعیه), or view on
 | `index` | integer | Omit to list supporting files. Choose a listed PDF index to view one page. |
 | `page` | integer | PDF page, starting at 1 (default `1`) |
 | `extract_text` | boolean | Return page text and image. If is_ocr=true, use text only for discovery and re-read the image for material claims and figures. (default `True`) |
+| `search_text` | string | Search up to three pages starting at page in the indexed PDF. Returns the first match and image. Continue with search.next_page. |
 
 ### `codal_company`
 

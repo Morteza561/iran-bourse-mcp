@@ -32,6 +32,27 @@ def test_hidden_alternate_warnings():
     assert cr.visible_text(html) == ("شفاف سازی", False)
 
 
+def test_compare_identity_units_unknown_and_reason():
+    from copy import deepcopy
+
+    doc = cr.disclosure(form() + '<span id="ucNavigateToNextPrevLetter_lblCorrectionDesc">اصلاح مبلغ</span>')
+    assert doc["disclosure"]["correction_reason"] == "اصلاح مبلغ"
+    doc.update(tracing_no=13)
+    doc["disclosure"].update(issuer="الف", form_code=17)
+    prior = deepcopy(doc)
+    prior["tracing_no"] = 12
+    fields = prior["disclosure"]["fields"]
+    fields[0]["unit"] = "ریال"
+    fields[1]["unknown"] = False
+    assert cr.compare_disclosures(prior, doc)["changed_fields"] == 2
+    fields.append(fields[1])
+    assert cr.compare_disclosures(prior, doc)["status"] == "ambiguous_fields"
+    prior["disclosure"]["form_code"] = 18
+    assert cr.compare_disclosures(prior, doc)["status"] == "different_forms"
+    prior["disclosure"]["issuer"] = "ب"
+    assert cr.compare_disclosures(prior, doc)["status"] == "unverified_issuer"
+
+
 @pytest.mark.parametrize("bad", [
     "Object moved to here.", "{{ctrl.responseMessage}}", "var clientDataSource = {",
     "<html>partial", "var datasource = {}", "captcha", form().replace('"TracingNo": 13', '"TracingNo": 15'),

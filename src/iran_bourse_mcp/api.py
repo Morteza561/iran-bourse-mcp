@@ -19,6 +19,7 @@ import httpx
 from . import codal_cache
 from . import codal_reports as cr
 from .client import Http, UpstreamError
+from .metrics import count
 
 _log = logging.getLogger(__name__)
 
@@ -394,12 +395,15 @@ class TseApi:
                 raise UpstreamError("Attachment is not a complete PDF. Use the direct link.")
             return bytes(data)
 
-    async def _codal_fetch(self, full: str, tracing_no: int | None, pdf: bool = False) -> Any:
+    async def _codal_fetch(self, full: str, tracing_no: int | None, pdf: bool = False, *, direct: bool = False) -> Any:
         key = f"codal:{tracing_no}:{full}" if tracing_no else f"t:{full}"
+        if direct:
+            key = "verified:" + key
         kind = "pdf" if pdf else "attachments" if "Attachment.aspx" in full else "letter"
         started = time.monotonic()
         cached = self.http._cache_get(key)
         if cached is not None:
+            count("memory")
             _log.info("codal trace=%s kind=%s cache=hit elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
             return cached
         saved = await codal_cache.get(key)
@@ -411,11 +415,12 @@ class TseApi:
                     if not result.startswith(b"%PDF-") or b"%%EOF" not in result[-1024:]:
                         raise ValueError("incomplete PDF")
                 else:
-                    self._validate_page(result, kind, tracing_no)
+                    self._validate_page(result, kind, tracing_no, direct)
             except (ValueError, UpstreamError):
                 _log.warning("codal trace=%s kind=%s cache=rejected", tracing_no, kind)
             else:
                 self.http._cache_put(key, result, min(remaining, STATIC), len(raw))
+                count("disk")
                 _log.info("codal trace=%s kind=%s cache=disk elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
                 return result
         # Codal answers bursts of report pages with a captcha («کد امنیتی») for several minutes: one page at a time, spaced
@@ -424,6 +429,7 @@ class TseApi:
         async with self._codal_lock:
             cached = self.http._cache_get(key)
             if cached is not None:
+                count("shared")
                 _log.info("codal trace=%s kind=%s cache=shared elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
                 return cached
             wait_blocked = self._codal_blocked_until - time.monotonic()
@@ -437,12 +443,13 @@ class TseApi:
             gap = self._codal_last + self._codal_gap - time.monotonic()
             if gap > 0:
                 await asyncio.sleep(gap)
+            count("miss")
             try:
                 if pdf:
                     result = await self._read_pdf(full)
                 else:
-                    result = await self.http.get_text(full, ttl=0.0)
-                    self._validate_page(result, kind, tracing_no)
+                    result = await self.http.direct_text(full) if direct else await self.http.get_text(full, ttl=0.0)
+                    self._validate_page(result, kind, tracing_no, direct)
             except (ValueError, httpx.HTTPError, UpstreamError) as exc:
                 reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 _log.warning("codal trace=%s kind=%s status=%s error=%s elapsed_ms=%d", tracing_no, kind,
@@ -459,7 +466,7 @@ class TseApi:
                       len(result), (time.monotonic() - started) * 1000)
             return result
 
-    def _validate_page(self, html: str, kind: str, tracing_no: int | None) -> None:
+    def _validate_page(self, html: str, kind: str, tracing_no: int | None, direct: bool = False) -> None:
         if not html or "object moved to" in html.lower():
             raise ValueError("empty or redirect page")
         if "var datasource" not in html and ("کد امنیتی" in html or "captcha" in html.lower()):
@@ -475,9 +482,15 @@ class TseApi:
             data = cr.datasource(html)
             if not data:
                 raise ValueError("malformed report")
+            if direct and not data.get("tracingNo"):
+                raise ValueError("unverified report identity")
             if tracing_no and data.get("tracingNo") and str(data["tracingNo"]) != str(tracing_no):
                 raise ValueError("report tracing number mismatch")
+            if direct and not cr.grids(data):
+                raise ValueError("no structured report rows")
         elif cr.disclosure(html, tracing_no) is None:
+            if direct:
+                raise ValueError("unverified report identity. Try a statement sheet or omit page_url")
             text, _ = cr.visible_text(html)
             if not text or "{{" in text or "خطا در" in text[:40] or "server error" in text[:80].lower():
                 raise ValueError("empty, error or unrendered page")
