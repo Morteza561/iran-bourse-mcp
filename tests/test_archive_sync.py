@@ -99,3 +99,19 @@ async def test_resume_and_cooldown(db, monkeypatch):
     assert db.execute("SELECT buy_i_value FROM client_types").fetchall() == [(22,)]
     assert api.daily_prices.await_count == 3 and api.market_watch_all.await_count == 1
     assert db.execute("SELECT status FROM archive_checks").fetchone() == ("checked",)
+
+
+async def test_contract_unit_repair(db, monkeypatch):
+    monkeypatch.setattr(sync.asyncio, "sleep", AsyncMock())
+    api = AsyncMock()
+    api.market_watch_all.return_value = [dict(insCode="1", lva="x", lvc="x", flow=3, ztt=3)]
+    api.client_type_all.return_value = [CLIENT]
+    api.daily_prices.return_value = [dict(BAR, qTotCap=110000)]
+    api.client_type_history_all.return_value = [CLIENT]
+    api.instrument_info.return_value = dict(insCode="1", instrumentID="IRO9TEST", contractSize=1000)
+    await sync.batch(db, api, dt.date(2026, 12, 30))
+    assert db.execute("SELECT buy_i_volume,buy_i_value FROM client_types").fetchone() == (2, 22000)
+    assert db.execute("SELECT status FROM archive_checks").fetchone() == ("checked",)
+    assert sync.merge(db, "1", "2026-12-01", "2026-12-30", [dict(BAR, qTotCap=110001)],
+                      [CLIENT], 1000)[2] == ["2026-12-30"]
+    assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22000,)

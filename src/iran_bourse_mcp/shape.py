@@ -53,6 +53,17 @@ def archive_rows(code, rows, start, end, *, flows=False):
     return result
 
 
+def contract_flow(price, flow, size):
+    """Scale per-unit derivative values only when the exchange totals agree exactly."""
+    if consistent_flow(price, flow):
+        return flow
+    if type(size) is int and size > 1:
+        scaled = flow[:8] + [n * size for n in flow[8:]]
+        if consistent_flow(price, scaled):
+            return scaled
+    return None
+
+
 def consistent_flow(price, flow):
     return bool(price and flow and price[7]
                 and sum(flow[:2]) == sum(flow[2:4]) == price[6]

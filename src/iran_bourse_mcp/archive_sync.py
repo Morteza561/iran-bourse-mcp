@@ -59,12 +59,12 @@ def _write(db, table, columns, code, rows):
     return db.total_changes - before
 
 
-def merge(db, code, start, end, bars, clients):
+def merge(db, code, start, end, bars, clients, size=None):
     prices = shape.archive_rows(code, bars, start, end)
     flows = shape.archive_rows(code, clients, start, end, flows=True)
     if not prices:
         raise ValueError("empty price history")
-    valid = {d: v for d, v in flows.items() if shape.consistent_flow(prices.get(d), v)}
+    valid = {d: row for d, v in flows.items() if (row := shape.contract_flow(prices.get(d), v, size))}
     gaps = {d for d, v in prices.items() if v[8] and d not in valid} | (
         flows.keys() - prices.keys()
     )
@@ -145,6 +145,28 @@ def schedule(db, target, watch, active):
     log.info("archive scheduled target=%s active=%d queued=%d", target, len(codes), len(work))
 
 
+async def contract_size(db, api, code, bars, clients):
+    saved = db.execute("SELECT size FROM archive_contracts WHERE ins_code=?", (code,)).fetchone()
+    if saved:
+        return saved[0]
+    totals = {str(b["dEven"]): b.get("qTotCap") for b in bars}
+    for row in clients:
+        total = totals.get(str(row["recDate"]))
+        buy = (row.get("buy_I_Value") or 0) + (row.get("buy_N_Value") or 0)
+        if total and buy and total > buy and total % buy == 0:
+            await asyncio.sleep(2)
+            info = await api.instrument_info(code)
+            size = info.get("contractSize")
+            iid = info.get("instrumentID") or ""
+            if (str(info.get("insCode")) == code and type(size) is int and size > 1
+                    and iid.startswith(("IRO9", "IROF", "IROA", "IROB", "IRO4"))):
+                with db:
+                    db.execute("INSERT OR REPLACE INTO archive_contracts VALUES(?,?,?)", (code, iid, size))
+                return size
+            break
+    return None
+
+
 async def batch(db, api, target):
     db.execute("""CREATE TABLE IF NOT EXISTS archive_checks(
         ins_code TEXT PRIMARY KEY, target TEXT, checked_utc TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -152,6 +174,25 @@ async def batch(db, api, target):
     db.execute("""CREATE TABLE IF NOT EXISTS sync_queue(
         ins_code TEXT PRIMARY KEY, target TEXT, priority INTEGER, attempts INTEGER DEFAULT 0,
         since TEXT DEFAULT '2026-11-25', retry INTEGER DEFAULT 0)""")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_contracts'").fetchone():
+        sizes = []
+        if db.execute("SELECT 1 FROM archive_checks WHERE status='incomplete'").fetchone():
+            try:
+                for option in await api.option_market_watch():
+                    size = option.get("contractSize")
+                    for side in ("C", "P"):
+                        code = str(option.get("insCode_" + side) or "")
+                        if code.isdecimal() and type(size) is int and size > 1:
+                            sizes.append((code, size))
+            except UpstreamError as exc:
+                if exc.status in (403, 429):
+                    raise
+        with db:
+            db.execute("BEGIN")
+            db.execute("CREATE TABLE archive_contracts(ins_code TEXT PRIMARY KEY, instrument_id TEXT, size INTEGER)")
+            db.executemany("INSERT OR IGNORE INTO archive_contracts(ins_code,size) VALUES(?,?)", sizes)
+            db.execute("""UPDATE sync_queue SET attempts=0, retry=0 WHERE ins_code IN (
+                SELECT ins_code FROM archive_checks WHERE status IN ('failed','incomplete'))""")
     end = target.isoformat()
     if not db.execute("SELECT 1 FROM sync_queue WHERE target=?", (end,)).fetchone():
         watch = await api.market_watch_all()
@@ -172,7 +213,8 @@ async def batch(db, api, target):
             bars = await api.daily_prices(code, 0 if days > 180 else max(days + 5, 10))
             await asyncio.sleep(2)
             clients = await api.client_type_history_all(code)
-            p, c, gaps = merge(db, code, start.isoformat(), end, bars, clients)
+            size = await contract_size(db, api, code, bars, clients)
+            p, c, gaps = merge(db, code, start.isoformat(), end, bars, clients, size)
             prices += p
             flows += c
             if priority <= 0 and not any(
