@@ -1455,3 +1455,29 @@ def flow_window(records, dates):
     return {"dates": dates, "coverage": coverage, "excluded_incomplete": len(histories)-len(rows),
             "matched": len(rows), "rows": rows, "status": "ok" if rows else "no_complete_histories",
             "note": "All asset classes. Observed trading dates only. Labels and sectors are current lookups. Power compares total individual value per summed daily participant count. Change compounds close/yesterday. Divergence means opposing price and flow signs."}
+
+
+def compare_statements(base, peer, symbol):
+    if not peer:
+        return {"symbol": symbol, "status": "unavailable"}
+    result = {"symbol": symbol, "report": peer["report"], "tracing_no": peer["letter"]["tracing_no"]}
+    keys = ("period_end", "period_months", "fiscal_year_end")
+    if any(not base["report"].get(k) or base["report"][k] != peer["report"].get(k) for k in keys):
+        return {**result, "status": "period_mismatch"}
+    if base["report"].get("consolidated") != peer["report"].get("consolidated"):
+        return {**result, "status": "scope_mismatch"}
+    def template(statement):
+        items = statement["balance"].get("items", {})
+        if "customer_deposits" in items:
+            return "bank"
+        if "technical_reserves" in items:
+            return "insurance"
+        return "general" if "revenue" in statement["income"].get("items", {}) else None
+
+    if not template(base) or template(base) != template(peer):
+        return {**result, "status": "template_mismatch"}
+    keys = ("gross_margin_pct", "net_margin_pct", "operating_margin_pct", "net_profit_growth_pct",
+            "revenue_growth_pct", "loans_to_deposits_pct", "loss_ratio_pct", "debt_ratio_pct")
+    values = {k: peer["ratios"][k] for k in keys if k in base["ratios"] and k in peer["ratios"]}
+    return {**result, "status": "matched" if values else "no_common_metrics", "peer_pct": values,
+            "estimated_issuer_minus_peer_pp": {k: round(base["ratios"][k]-v, 2) for k, v in values.items()}}

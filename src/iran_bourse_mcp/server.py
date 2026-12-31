@@ -772,9 +772,23 @@ async def financial_statements(
     period: Annotated[str, Field(description="'latest' = the newest statements, interim (3/6/9 months) or annual; 'annual' = the newest full fiscal year")] = "latest",
     consolidated: Annotated[bool, Field(description="True for the group (تلفیقی) statements; default the company's own")] = False,
     history: Annotated[int, Field(ge=1, le=6, description="Also return revenue, profits and EPS of this many earlier periods (1 = only the latest)")] = 1,
+    peers: Annotated[list[str] | None, Field(max_length=3, description="Up to three comparable companies for matching-period percentage differences")] = None,
 ) -> dict:
     """A company's financial statements from Codal (صورت‌های مالی): income statement, balance sheet and cash flow, each as key items for this period, the same period last year and the last full year (revenue, cost of revenue, gross/operating/net profit, EPS, total assets, equity, debt, cash, operating cash flow, capex, dividends paid...), plus margins, growth, ROE/ROA on trailing twelve months, current ratio and leverage. Banks (loans, customer deposits, loan interest, fee income, loans-to-deposits) and insurers (premiums, claims, technical reserves, loss ratio) are read in their own templates. Amendments and audited re-issues replace earlier versions. Amounts in million rial, EPS in rial. For the full tables of a letter use codal_letter."""
-    return await svc().financial_statements(symbol, period, consolidated, history)
+    from . import shape
+
+    result = await svc().financial_statements(symbol, period, consolidated, history)
+    if peers and result.get("latest"):
+        comparisons = []
+        for peer in dict.fromkeys(peers):
+            try:
+                other = await svc().financial_statements(peer, period, consolidated, 1)
+            except _EXPECTED_ERRORS:
+                comparisons.append({"symbol": peer, "status": "unavailable"})
+                continue
+            comparisons.append(shape.compare_statements(result["latest"], other.get("latest"), peer))
+        result["peer_comparison"] = comparisons
+    return result
 
 
 @tool()

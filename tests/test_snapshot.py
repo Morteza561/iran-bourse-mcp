@@ -63,3 +63,15 @@ def test_verified_window():
     assert row["estimated_change_pct"] == -19 and row["estimated_divergence"]
     rows[0][-1] += 1
     assert not shape.flow_window(rows, ["b", "a"])["rows"]
+
+
+def test_statement_comparability():
+    from iran_bourse_mcp import shape
+
+    report = dict(period_end="1405/06/31", period_months=6, fiscal_year_end="1405/12/29", consolidated=False)
+    base = dict(report=report, letter={"tracing_no": 1}, ratios={"net_margin_pct": 12},
+                balance={}, income={"items": {"revenue": {}}})
+    other = dict(base, ratios={"net_margin_pct": 15})
+    assert shape.compare_statements(base, other, "X")["estimated_issuer_minus_peer_pp"]["net_margin_pct"] == -3
+    other["report"] = dict(report, period_months=3)
+    assert shape.compare_statements(base, other, "X")["status"] == "period_mismatch"
