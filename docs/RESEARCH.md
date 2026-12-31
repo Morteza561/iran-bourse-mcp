@@ -11,3 +11,17 @@ financial_statements chooses the requested sheet scope inside a filing. Use repo
 Run python -m iran_bourse_mcp.research snapshot.json output.csv with a smart-money v1 JSON snapshot. Optional --archive accepts JSON lines of [universe_id, ins_code_string, TSETMC_clientType_rows]. Optional --weights accepts a JSON map of seven component weights totaling 100. Use --forward with a common future holding period CSV containing id,entry_date,exit_date,adjusted_open,adjusted_close for gross forward returns. Missing exits stay blank. Use point-in-time universes, keep delistings and check investability separately.
 
 The estimated research variant reuses original volume and intraday scores. Persistence awards 20 per positive day in five. Per-capita is 50 times the median ratio capped at 100. Published flow uses 50 plus net turnover percentage clipped to 0–100. Buyer power p maps to 100p/(1+p) when available. Relative strength uses 50 plus five times the five-session excess percentage points clipped to 0–100. Supplied index membership is unverified. Missing benchmarks use the median of at least three other same-market industry peers. Single-price sessions use a separate net turnover proxy capped at 50 points. This duplicates some flow exposure and requires validation. Missing scores remain ranges. Review flags are exploratory and do not assess fundamentals, execution or investment suitability.
+
+## Historical data
+
+Compose imports a checksum-pinned [Tehran Stocks snapshot](https://github.com/ghodsizadeh/tehran-stocks/releases/tag/data-latest) in the background on first start. Allow 2 GiB free and install zstd for a manual setup. Set IRAN_BOURSE_SNAPSHOT to the SQLite path and IRAN_BOURSE_SEED_SNAPSHOT=1 to enable download. A changed upstream artifact fails closed. Live queries stay available independently.
+
+Use price_history(symbol="فولاد", archive=true, limit=3) for stored prices. The December 16, 2026 snapshot covers prices through December 15 and investor flows through November 25 at most. Check each symbol's coverage. Adjustments can include events through the snapshot date. Avoid using these adjustments as point-in-time data.
+
+Use real_legal_flow(symbol=["فولاد","وبملت"], sessions=["2026-11-25","2026-11-24"], archive=true) for offline investor flows. Inspect missing and rejected dates before comparing windows. A mismatch in published trade totals can reflect different coverage. Excluding these rows avoids assuming they are comparable.
+
+## Codal review
+
+Use codal_letter(tracing_no=[1663231,1662583,1662728]) for up to five summaries. Check status and retry. Open individual filings for full text and tables. For a supporting document list, use codal_attachment(tracing_no=1663231), then add index=1 and page=1. Docker includes Poppler and Tesseract. OCR runs locally when the PDF text looks unusable. Verify every figure against the returned image. Set extract_text=false to skip extraction.
+
+IRAN_BOURSE_CODAL_DB enables shared on-disk caching of public Codal records and documents. Listing rows expire after seven days, reports and attachment lists after six hours and PDFs after thirty days. Recheck amendments separately. Cached documents can lag source changes. The compressed payload budget is 512 MiB. SQLite indexes and free pages may consume additional space.

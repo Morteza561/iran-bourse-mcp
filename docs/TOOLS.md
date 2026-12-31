@@ -520,7 +520,7 @@ Read the CONTENT of any Codal letter (متن و جدول‌های اطلاعیه
 
 | parameter | type | description |
 |---|---|---|
-| `tracing_no`* | integer | Tracing number (شماره پیگیری) of the letter, from codal_filings or recent_filings |
+| `tracing_no`* | integer/array | Tracking number from codal_filings, or 1-5 numbers for compact sequential reads with retry list |
 | `sheet` | integer | Sheet id from the 'sheets' list of a previous call (e.g. the balance sheet or cash flow of a statement); omit for the first sheet |
 
 ### `codal_attachment`
@@ -532,6 +532,7 @@ List official Codal attachments (پیوست‌های اطلاعیه), or view on
 | `tracing_no`* | integer | Codal tracing number from codal_filings |
 | `index` | integer | Omit to list supporting files. Choose a listed PDF index to view one page. |
 | `page` | integer | PDF page, starting at 1 (default `1`) |
+| `extract_text` | boolean | Return searchable native or Persian/English OCR text with the image. Verify figures visually. (default `True`) |
 
 ### `codal_company`
 
