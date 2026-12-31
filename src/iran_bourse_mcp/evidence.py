@@ -13,6 +13,7 @@ import unicodedata
 from contextlib import closing
 
 from . import shape
+from .client import UpstreamError
 from .dates import TEHRAN_UTC_OFFSET, from_date, jdate, tehran_now
 from .text import ascii_digits, match_key
 
@@ -118,7 +119,8 @@ async def discover(db, b, day, page):
     except Exception as exc:
         with db:
             db.execute(
-                "UPDATE scans SET retry=?,error=? WHERE day=?", (now + 900, type(exc).__name__, day)
+                "UPDATE scans SET retry=?,error=? WHERE day=?",
+                (now + 900, str(getattr(exc, "status", None) or type(exc).__name__), day),
             )
         raise
 
@@ -238,7 +240,7 @@ async def process(db, b, job):
                 (
                     int(status not in (403, 429)),
                     now + 900,
-                    str(status or type(exc).__name__),
+                    str(status or type(exc.__cause__ or exc).__name__),
                     now,
                     trace,
                     part,
@@ -287,13 +289,24 @@ async def tick(db, b, step):
     )
     job = db.execute(
         """SELECT trace,part,raw FROM evidence JOIN filings USING(trace)
-        WHERE (payload IS NULL OR error='truncated') AND retry<=? AND attempts<3
+        WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable'))
+        AND retry<=? AND attempts<3
         AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>?)
         ORDER BY CASE WHEN error='truncated' THEN -1 WHEN ? THEN evidence.rowid ELSE priority END, published DESC LIMIT 1""",
         (now, now, step % 5 == 4),
     ).fetchone()
     if scan and (not job or step % 3 == 0):
-        await discover(db, b, *scan)
+        try:
+            await discover(db, b, *scan)
+        except (UpstreamError, ValueError, KeyError, TypeError) as exc:
+            # The search service and report host have independent throttles.
+            with db:
+                db.execute("UPDATE scans SET retry=max(retry,?)", (now + 900,))
+            log.warning(
+                "codal listing paused day=%s page=%s reason=%s",
+                *scan,
+                getattr(exc, "status", None) or type(exc).__name__,
+            )
     elif job:
         await process(db, b, job)
     else:

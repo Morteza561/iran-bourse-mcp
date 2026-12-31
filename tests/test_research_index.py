@@ -205,3 +205,17 @@ async def test_auditor_cover_index():
         assert (await b.codal_letter(1))["truncated"]
     finally:
         await b.aclose()
+
+
+async def test_search_cooldown_does_not_block_known_reports(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    b = AsyncMock()
+    b.api.codal_search.side_effect = UpstreamError("stop", status=429)
+    b.codal_letter.return_value = {"text": "گزارش"}
+    with closing(e.connect()) as db:
+        with db:
+            e.register(db, ROW, ROW["PublishDateTime"])
+        await e.tick(db, b, 0)
+        await e.tick(db, b, 3)
+    assert b.api.codal_search.await_count == 1 and b.codal_letter.await_count == 1
+    assert e.health()["documents"][0]["indexed"] == 1
