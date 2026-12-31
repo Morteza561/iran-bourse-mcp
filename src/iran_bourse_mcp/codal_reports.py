@@ -73,6 +73,85 @@ def datasource(html: str) -> dict | None:
     return d if isinstance(d, dict) else None
 
 
+def disclosure(html: str, tracing_no: int | None = None) -> dict | None:
+    """Codal material disclosures embed form values alongside an unrendered Angular template."""
+    match = re.search(r"\bvar\s+clientDataSource\s*=\s*", html)
+    if not match:
+        if "{{ctrl." in html or "disclosureCodalController" in html:
+            raise ValueError("unrendered disclosure template")
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html, match.end())
+        header = data["HeaderData"]["Result"]
+        form = data["FormData"]["Result"]
+        fields = form["Fields"]
+        actual = int(header["TracingNo"])
+        if any(data[k].get("Status", 0) != 0 for k in ("HeaderData", "FormData")):
+            raise ValueError
+        if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("invalid disclosure payload") from exc
+    if tracing_no is not None and actual != tracing_no:
+        raise ValueError("disclosure tracing number mismatch")
+
+    refs = {}
+    for kind, name in (("Prev", "amends"), ("New", "superseded_by")):
+        link = re.search(r'hl' + kind + r'Version"[^>]*>[^<]*?\(\s*(\d+)\s*\)', html)
+        if link:
+            refs[name] = int(link[1])
+    lines = [tidy(form.get("CustomTitle"))]
+    items = []
+    populated = 0
+    for field in fields:
+        kind = field.get("DataType")
+        caption = tidy(field.get("Caption") or field.get("Name"))
+        if kind == 11:
+            lines.append(caption)
+            continue
+        unknown = bool(field.get("IsUnknown"))
+        value = None if unknown else tidy(field.get("Value")) or None
+        units = field.get("UnitList") or []
+        if not isinstance(units, list):
+            raise ValueError("invalid disclosure units")
+        selected = field.get("SelectedUnit")
+        if selected in (-1, "-1", None):
+            selected = field.get("Unit")
+        unit = next((tidy(u.get("Text")) for u in units if isinstance(u, dict) and str(u.get("Value")) == str(selected)), "")
+        if kind == 6 and value and value == str(field.get("Code")):
+            value, unit = "انتخاب شده", ""
+        if kind == 20 and value and value.isdecimal():
+            refs["previous_tracing_no"] = int(value)
+        items.append({"code": field.get("Code"), "parent": field.get("ParentCode"), "caption": caption,
+                      "value": value, "unit": unit or None, "unknown": unknown})
+        if value is not None:
+            populated += 1
+            lines.append(f"{caption}: {value} {unit}".strip())
+        elif unknown:
+            lines.append(f"{caption}: نامشخص")
+    if not populated:
+        raise ValueError("empty disclosure")
+    return {"text": "\n".join(filter(None, lines)), "disclosure": {
+        "form_code": form.get("SelectedFormCode"), "fields": items, "references": refs,
+        "source": "clientDataSource", "attachments_read": False,
+    }}
+
+
+def attachment_list(html: str) -> list[dict]:
+    """Accept only the relative download format used by Codal, never arbitrary onclick URLs."""
+    files = []
+    for row in re.findall(r"<tr\b.*?</tr>", html, re.I | re.S):
+        link = re.search(r"""window\.open\(['"]DownloadFile\.aspx\?id=([A-Za-z0-9%_+=/-]+)['"]\)""", unescape(row))
+        if not link:
+            continue
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.I | re.S)
+        icon = re.search(r"/Images/(\w+)\.gif", row, re.I)
+        files.append({"index": len(files) + 1, "type": icon[1].lower() if icon else None,
+                      "description": visible_text(cells[1])[0] if len(cells) > 1 else "",
+                      "url": "https://codal.ir/Reports/DownloadFile.aspx?id=" + link[1]})
+    return files
+
+
 def sheets(html: str) -> list[dict]:
     m = re.search(r'<select[^>]*name="ctl00\$ddlTable".*?</select>', html, re.S)
     if not m:
@@ -101,17 +180,26 @@ class _Text(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
-        self._skip = 0
+        self._skip: list[str] = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in self.SKIP:
-            self._skip += 1
+        if self._skip:
+            if tag == self._skip[-1]:
+                self._skip.append(tag)
+            return
+        attributes = dict(attrs)
+        hidden = "hidden" in attributes or re.search(
+            r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", attributes.get("style") or "", re.I
+        )
+        if tag in self.SKIP or hidden:
+            if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+                self._skip.append(tag)
         elif tag in self.BREAK:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in self.SKIP and self._skip:
-            self._skip -= 1
+        if self._skip and tag == self._skip[-1]:
+            self._skip.pop()
 
     def handle_data(self, data):
         if not self._skip:

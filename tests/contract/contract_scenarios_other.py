@@ -10,6 +10,14 @@ from iran_bourse_mcp.text import ascii_digits
 CODAL = "https://codal.ir"
 
 
+@scenario("codal_attachment", "codal_attachment", codal=True, tracing_no=1663231)
+def _codal_attachment(run):
+    assert run.out["tracing_no"] == 1663231
+    assert run.out["contents_read"] is False
+    assert run.out["files"][0]["index"] == 1
+    assert run.out["files"][0]["url"].startswith(CODAL + "/Reports/DownloadFile.aspx?id=")
+
+
 @scenario("codal_filings", "codal_filings", codal=True, symbol="فولاد", limit=5)
 def _codal_filings(run):
     out, raw = run.out, run.rec.body("search.codal.ir")

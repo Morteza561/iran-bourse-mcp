@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 import re
+import subprocess
+import sys
 import time
+from collections import OrderedDict
 from typing import Any
 
 from . import (
@@ -124,6 +128,23 @@ def _time_arg(value: str | int | None) -> int | None:
         raise InputError(str(exc)) from exc
 
 
+def _pdf_page(data: bytes, page: int) -> tuple[int, bytes]:
+    """Render a single bounded page, including image-only scans. No shell, filenames or user URLs."""
+    def run(*args: str) -> bytes:
+        if sys.platform == "linux":
+            args = ("prlimit", "--as=536870912", "--cpu=8", "--", *args)
+        return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              check=True, timeout=12).stdout
+
+    match = re.search(rb"(?m)^Pages:\s+(\d+)", run("pdfinfo", "-"))
+    if not match or not 1 <= page <= int(match[1]):
+        raise ValueError("invalid PDF page")
+    image = run("pdftoppm", "-jpeg", "-singlefile", "-scale-to", "1600", "-f", str(page), "-l", str(page), "-")
+    if not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
+        raise ValueError("incomplete image")
+    return int(match[1]), image
+
+
 class Bourse:
     """Facade over :class:`TseApi` implementing every tool."""
 
@@ -132,6 +153,8 @@ class Bourse:
         self.api = TseApi(self.http)
         self.resolver = Resolver(self.api)
         self.market_source = "tsetmc"
+        self._render_lock = asyncio.Lock()
+        self._codal_rows: OrderedDict[int, tuple[float, dict]] = OrderedDict()
         self._past_memo: dict[tuple, Any] = {}
 
     async def aclose(self) -> None:
@@ -1675,6 +1698,7 @@ class Bourse:
             params["PageNumber"] = current
             data = await self.api.codal_search(**params)
             total, total_pages = data.get("Total"), data.get("Page")
+            self._remember_letters(data.get("Letters") or [])
             page_letters = [shape.shape_codal_letter(r, CODAL_SITE) for r in data.get("Letters", [])]
             scanned += len(page_letters)
             pages_read += 1
@@ -1714,23 +1738,72 @@ class Bourse:
         }
 
     # ------------------------------------------------------------------ Codal letter contents
+    def _remember_letters(self, rows: list[dict]) -> None:
+        # Keep a day's listing handy for a screening run without evicting large cached reports.
+        expires = time.monotonic() + 1800
+        for row in rows:
+            trace = row.get("TracingNo")
+            if isinstance(trace, int) and row.get("Url"):
+                self._codal_rows[trace] = (expires, row)
+                self._codal_rows.move_to_end(trace)
+                if len(self._codal_rows) > 1024:
+                    self._codal_rows.popitem(last=False)
+
     async def _codal_row(self, tracing_no: int) -> dict:
-        data = await self.api.codal_search(TracingNo=int(tracing_no))
+        cached = self._codal_rows.get(tracing_no)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        try:
+            data = await self.api.codal_search(TracingNo=int(tracing_no))
+        except UpstreamError as exc:
+            logging.getLogger(__name__).warning("codal trace=%s kind=lookup status=%s", tracing_no, exc.status)
+            raise
+        self._remember_letters(data.get("Letters") or [])
         for row in data.get("Letters") or []:
             if row.get("TracingNo") == int(tracing_no):
                 return row
         raise InputError(f"No Codal letter has tracing number {tracing_no}. Find one with codal_filings.")
+
+    async def codal_attachment(self, tracing_no: int, index: int | None, page: int) -> tuple[dict, bytes | None]:
+        row = await self._codal_row(tracing_no)
+        url = row.get("AttachmentUrl") or row.get("Url") or ""
+        if not row.get("HasAttachment"):
+            return {"tracing_no": tracing_no, "files": []}, None
+        if not re.fullmatch(r"(?:https://(?:www\.)?codal\.ir)?/?Reports/Attachment\.aspx\?LetterSerial=[\w%+=/-]+", url):
+            raise UpstreamError("Unsupported attachment listing URL")
+        html = await self.api.codal_page(url[url.index("Reports/"):], tracing_no=tracing_no)
+        files = cr.attachment_list(html)
+        if index is None:
+            return {"tracing_no": tracing_no, "files": files, "contents_read": False}, None
+        if not 1 <= index <= len(files) or page < 1:
+            raise InputError("Choose a listed attachment index and a positive page number.")
+        file = files[index - 1]
+        async with self._render_lock:
+            data = await self.api.codal_pdf(file["url"], tracing_no)
+            try:
+                pages, image = await asyncio.to_thread(_pdf_page, data, page)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                logging.getLogger(__name__).warning("codal trace=%s index=%s page=%s render=%s", tracing_no, index, page, type(exc).__name__)
+                raise UpstreamError("PDF page unavailable. Check the page number, use the direct link or install poppler-utils.") from exc
+        return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages}, image
 
     async def codal_letter(self, tracing_no: int, sheet: int | None = None) -> dict:
         row = await self._codal_row(tracing_no)
         out: dict[str, Any] = shape.shape_codal_letter(row, CODAL_SITE)
         url = row.get("Url") or ""
         if not (row.get("HasHtml") and "Decision.aspx" in url):
-            out["note"] = "This letter has no readable page on Codal; use its PDF or Excel link."
+            out["note"] = ("No HTML report. Use codal_attachment to inspect the supporting files."
+                           if row.get("HasAttachment") else "This letter has no readable page on Codal; use its PDF or Excel link.")
             return out
-        html = await self.api.codal_page(url, sheet)
+        html = await self.api.codal_page(url, sheet, tracing_no=tracing_no)
         ds = cr.datasource(html)
         if ds is None:
+            form = cr.disclosure(html, tracing_no)
+            if form:
+                out.update(form)
+                if out["has"]["attachment"]:
+                    out["note"] = "Read supporting files separately with codal_attachment. Check references for amendments."
+                return out
             out["text"], truncated = cr.visible_text(html)
             if truncated:
                 out["truncated"] = True

@@ -8,12 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from typing import Any
 from urllib.parse import quote, urlencode
 
+import httpx
+
+from . import codal_reports as cr
 from .client import Http, UpstreamError
+
+_log = logging.getLogger(__name__)
 
 CDN = os.environ.get("IRAN_BOURSE_CDN_URL", "https://cdn.tsetmc.com/api").rstrip("/")
 WEBGW = os.environ.get("IRAN_BOURSE_WEBGW_URL", "https://webgw.tse.ir").rstrip("/")
@@ -357,20 +363,55 @@ class TseApi:
         query.update({k: str(v) for k, v in params.items() if v is not None})
         return await self.http.get_json(f"{CODAL_SEARCH}?{urlencode(query)}", ttl=SHORT) or {}
 
-    async def codal_page(self, url: str, sheet: int | None = None) -> str:
+    async def codal_page(self, url: str, sheet: int | None = None, *, tracing_no: int | None = None) -> str:
         """One Codal letter page (Reports/Decision.aspx...). A published letter never changes, so it is cached for hours."""
         full = url if url.startswith("http") else f"{CODAL_WWW}{url if url.startswith('/') else '/' + url}"
         if sheet is not None:
             full += ("&" if "?" in full else "?") + f"sheetId={int(sheet)}"
-        cached = self.http._cache_get(f"t:{full}")
+        return await self._codal_fetch(full, tracing_no)
+
+    async def codal_pdf(self, url: str, tracing_no: int) -> bytes:
+        if not url.startswith("https://codal.ir/Reports/DownloadFile.aspx?id="):
+            raise UpstreamError("Unsupported Codal attachment link")
+        return await self._codal_fetch(url, tracing_no, pdf=True)
+
+    async def _read_pdf(self, url: str) -> bytes:
+        client = self.http._get_client()
+        async with client.stream("GET", url, follow_redirects=False, headers={"Accept-Encoding": "identity"}) as response:
+            if response.status_code != 200:
+                if response.status_code == 429:
+                    self._codal_blocked_until = time.monotonic() + CODAL_CAPTCHA_COOLDOWN
+                raise UpstreamError(f"Codal attachment HTTP {response.status_code}", status=response.status_code)
+            data = bytearray()
+            async for chunk in response.aiter_raw():
+                data.extend(chunk)
+                if len(data) > 10 * 1024 * 1024:
+                    raise UpstreamError("Attachment exceeds 10 MiB. Use the direct link.")
+            if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
+                if b"captcha" in data.lower() or "کد امنیتی".encode() in data:
+                    self._codal_blocked_until = time.monotonic() + CODAL_CAPTCHA_COOLDOWN
+                raise UpstreamError("Attachment is not a complete PDF. Use the direct link.")
+            return bytes(data)
+
+    async def _codal_fetch(self, full: str, tracing_no: int | None, pdf: bool = False) -> Any:
+        key = f"codal:{tracing_no}:{full}" if tracing_no else f"t:{full}"
+        kind = "pdf" if pdf else "attachments" if "Attachment.aspx" in full else "letter"
+        started = time.monotonic()
+        cached = self.http._cache_get(key)
         if cached is not None:
+            _log.info("codal trace=%s kind=%s cache=hit elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
             return cached
         # Codal answers bursts of report pages with a captcha («کد امنیتی») for several minutes: one page at a time, spaced
         if self._codal_lock is None:
             self._codal_lock = asyncio.Lock()
         async with self._codal_lock:
+            cached = self.http._cache_get(key)
+            if cached is not None:
+                _log.info("codal trace=%s kind=%s cache=shared elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
+                return cached
             wait_blocked = self._codal_blocked_until - time.monotonic()
             if wait_blocked > 0:
+                _log.info("codal trace=%s kind=%s cooldown_s=%d", tracing_no, kind, wait_blocked + 1)
                 raise UpstreamError(
                     f"Codal is asking for a captcha after many report pages; not asking again for about {int(wait_blocked) + 1} s. "
                     "Retry in a few minutes (the filings list still works).",
@@ -380,18 +421,44 @@ class TseApi:
             if gap > 0:
                 await asyncio.sleep(gap)
             try:
-                html = await self.http.get_text(full, ttl=0.0)
+                if pdf:
+                    result = await self._read_pdf(full)
+                else:
+                    result = await self.http.get_text(full, ttl=0.0)
+                    self._validate_page(result, kind, tracing_no)
+            except (ValueError, httpx.HTTPError, UpstreamError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                _log.warning("codal trace=%s kind=%s status=%s error=%s elapsed_ms=%d", tracing_no, kind,
+                             getattr(exc, "status", None), reason, (time.monotonic() - started) * 1000)
+                if isinstance(exc, UpstreamError):
+                    raise
+                raise UpstreamError(f"Codal {kind} unavailable ({reason}). Check the original document.") from exc
             finally:
                 self._codal_last = time.monotonic()
-            if "datasource" not in html and ("کد امنیتی" in html or "captcha" in html.lower()):
-                self._codal_blocked_until = time.monotonic() + CODAL_CAPTCHA_COOLDOWN
-                raise UpstreamError(
-                    "Codal is asking for a captcha after many report pages in a short time. Retry in a few minutes "
-                    "(the filings list and its PDF/Excel links still work).",
-                    status=429,
-                )
-            self.http._cache_put(f"t:{full}", html, STATIC, len(html))
-            return html
+            self.http._cache_put(key, result, STATIC, len(result))
+            _log.info("codal trace=%s kind=%s cache=miss size=%d elapsed_ms=%d", tracing_no, kind,
+                      len(result), (time.monotonic() - started) * 1000)
+            return result
+
+    def _validate_page(self, html: str, kind: str, tracing_no: int | None) -> None:
+        if not html or "object moved to" in html.lower():
+            raise ValueError("empty or redirect page")
+        if "var datasource" not in html and ("کد امنیتی" in html or "captcha" in html.lower()):
+            self._codal_blocked_until = time.monotonic() + CODAL_CAPTCHA_COOLDOWN
+            raise UpstreamError("Codal is asking for a captcha. Retry in a few minutes.", status=429)
+        if "<html" in html.lower() and "</html>" not in html.lower():
+            raise ValueError("incomplete Codal page")
+        if kind == "attachments":
+            files = cr.attachment_list(html)
+            if not files or len(files) < html.count("GridRowSelect(dgAttachmentList,"):
+                raise ValueError("incomplete attachment list")
+        elif "var datasource" in html:
+            if not cr.datasource(html):
+                raise ValueError("malformed report")
+        elif cr.disclosure(html, tracing_no) is None:
+            text, _ = cr.visible_text(html)
+            if not text or "{{" in text or "خطا در" in text[:40] or "server error" in text[:80].lower():
+                raise ValueError("empty, error or unrendered page")
 
     async def codal_attachments(self, main_table_row_id: int | str) -> list[dict]:
         return (

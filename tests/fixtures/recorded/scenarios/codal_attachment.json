@@ -1,0 +1,9 @@
+{
+ "scenario": "codal_attachment",
+ "tool": "codal_attachment",
+ "recorded_at": "2026-12-31T13:06:00",
+ "requests": [
+  "codal__api_search_v2_q-8a1dc597",
+  "codalpage__Reports_Attachment_aspx-e36d8a86"
+ ]
+}
