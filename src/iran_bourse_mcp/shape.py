@@ -1012,12 +1012,100 @@ def shape_statistics(rows: list[dict]) -> list[dict]:
     return out
 
 
+def _html_workbook(data: bytes) -> dict:
+    """Codal .xls exports are Office HTML. Keep physical table coordinates, respecting merges."""
+    from html.parser import HTMLParser
+
+    text = data.decode("utf-8-sig").strip()
+    if (
+        "urn:schemas-microsoft-com:office:excel" not in text[:1024]
+        or not text.lower().endswith("</html>")
+        or "captcha" in text.lower()
+        or "کد امنیتی" in text
+        or "Thread was being aborted" in text
+    ):
+        raise ValueError("Invalid Excel HTML")
+
+    class Reader(HTMLParser):
+        table = row = col = size = 0
+        inside = False
+        parts = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "table":
+                if self.inside:
+                    raise ValueError("nested table")
+                if "rayanDynamicStatement" not in (dict(attrs).get("class") or "").split():
+                    return
+                self.inside = True
+                self.table += 1
+                self.row = 0
+                self.spans = {}
+            elif self.inside and tag == "tr":
+                self.row += 1
+                self.col = 0
+            elif self.inside and tag in ("td", "th"):
+                if self.parts is not None or not self.row:
+                    raise ValueError("invalid cell")
+                self.parts = []
+                opts = dict(attrs)
+                height, width = (int(opts.get(k, "1")) for k in ("rowspan", "colspan"))
+                while self.spans.get(self.col, 0) >= self.row:
+                    self.col += 1
+                if not 1 <= height <= 30000 or not 1 <= width <= 512 or self.col + width > 512:
+                    raise ValueError("invalid span")
+                n = self.col + 1
+                label = ""
+                while n:
+                    n, rem = divmod(n - 1, 26)
+                    label = chr(65 + rem) + label
+                self.address = f"table{self.table}!{label}{self.row}"
+                for i in range(self.col, self.col + width):
+                    if self.spans.get(i, 0) >= self.row:
+                        raise ValueError("overlapping cells")
+                    self.spans[i] = self.row + height - 1
+                self.col += width
+
+        def handle_data(self, value):
+            if self.parts is not None:
+                self.parts.append(value)
+
+        def handle_endtag(self, tag):
+            if tag in ("td", "th") and self.parts is not None:
+                value = clean("".join(self.parts))
+                self.parts = None
+                if value:
+                    self.size += len(value)
+                    if self.size > 800000 or len(cells) >= 30000:
+                        raise ValueError("cell budget")
+                    cells[self.address] = value
+            elif tag == "table":
+                self.inside = False
+
+    cells = {}
+    reader = Reader()
+    reader.feed(
+        re.sub(r"<(script|style|app-debug-info)\b[^>]*>.*?</\1>", "", text, flags=re.I | re.S)
+    )
+    reader.close()
+    if reader.inside or reader.parts is not None or not cells:
+        raise ValueError("incomplete Excel HTML")
+    return {
+        "cells": cells,
+        "text_method": "excel_html",
+        "is_ocr": False,
+        "note": "Dynamic statement tables only, in document order. Formatted values.",
+    }
+
+
 def workbook_cells(data: bytes) -> dict:
     """Bounded XLSX reader. Read cached values only, never macros, formulas or relationships."""
     import io
     import zipfile
     from xml.etree import ElementTree
 
+    if not data.startswith(b"PK"):
+        return _html_workbook(data)
     with zipfile.ZipFile(io.BytesIO(data)) as book:
         names = book.namelist()
         if (

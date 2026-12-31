@@ -15,6 +15,7 @@ from contextlib import closing
 from . import shape
 from .client import UpstreamError
 from .dates import TEHRAN_UTC_OFFSET, from_date, jdate, tehran_now
+from .pacing import background
 from .text import ascii_digits, match_key
 
 log = logging.getLogger(__name__)
@@ -120,7 +121,15 @@ async def discover(db, b, day, page):
         with db:
             db.execute(
                 "UPDATE scans SET retry=?,error=? WHERE day=?",
-                (now + 900, str(getattr(exc, "status", None) or type(exc).__name__), day),
+                (
+                    now + max(900, getattr(exc, "retry_after", 0)),
+                    str(
+                        getattr(exc, "reason", None)
+                        or getattr(exc, "status", None)
+                        or type(exc).__name__
+                    ),
+                    day,
+                ),
             )
         raise
 
@@ -153,7 +162,12 @@ async def extract(b, row, part):
             ]
     elif part == "excel":
         data = await b.api.report_file(row, True)
-        doc = await asyncio.to_thread(shape.workbook_cells, data)
+        try:
+            doc = await asyncio.to_thread(shape.workbook_cells, data)
+        except Exception:
+            b.http.codal.outcome("excel.codal.ir", "invalid_workbook")
+            raise
+        b.http.codal.outcome("excel.codal.ir", "valid")
         doc["url"] = row["ExcelUrl"]
     elif part.startswith("pdf:"):
         from .service import _pdf_page
@@ -233,24 +247,26 @@ async def process(db, b, job):
             )
     except Exception as exc:
         status = getattr(exc, "status", None)
+        resume = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp()) + max(
+            900, getattr(exc, "retry_after", 0)
+        )
+        reason = getattr(exc, "reason", None) or status or type(exc.__cause__ or exc).__name__
         with db:
             db.execute(
                 """UPDATE evidence SET attempts=attempts+?,retry=?,error=?,updated=?
             WHERE trace=? AND part=?""",
                 (
                     int(status not in (403, 429)),
-                    now + 900,
-                    str(status or type(exc.__cause__ or exc).__name__),
+                    resume,
+                    str(reason),
                     now,
                     trace,
                     part,
                 ),
             )
             if status in (403, 429):
-                db.execute("INSERT OR REPLACE INTO collection_state VALUES(1,?)", (now + 900,))
-        log.warning(
-            "codal collection trace=%s part=%s reason=%s", trace, part, status or type(exc).__name__
-        )
+                db.execute("INSERT OR REPLACE INTO collection_state VALUES(1,?)", (resume,))
+        log.warning("codal collection trace=%s part=%s reason=%s", trace, part, reason)
 
 
 async def tick(db, b, step):
@@ -258,6 +274,13 @@ async def tick(db, b, step):
     today = tehran_now().date()
     with db:
         if step == 0:
+            db.execute("CREATE TABLE IF NOT EXISTS index_repairs(name TEXT PRIMARY KEY)")
+            if db.execute(
+                "INSERT OR IGNORE INTO index_repairs VALUES('office_html_pdf_tail')"
+            ).rowcount:
+                db.execute("""UPDATE evidence SET attempts=0,priority=1
+                    WHERE payload IS NULL AND (part='excel' OR part='pdf:0:1')
+                    AND error='UpstreamError'""")
             # Revisit old auditor covers whose links to financial sheets were omitted.
             db.execute("""UPDATE evidence SET error='truncated' WHERE part='report'
                 AND error IS NULL AND payload IS NOT NULL AND json_type(payload,'$.text')='text'
@@ -301,11 +324,14 @@ async def tick(db, b, step):
         except (UpstreamError, ValueError, KeyError, TypeError) as exc:
             # The search service and report host have independent throttles.
             with db:
-                db.execute("UPDATE scans SET retry=max(retry,?)", (now + 900,))
+                db.execute(
+                    "UPDATE scans SET retry=max(retry,?)",
+                    (now + max(900, getattr(exc, "retry_after", 0)),),
+                )
             log.warning(
                 "codal listing paused day=%s page=%s reason=%s",
                 *scan,
-                getattr(exc, "status", None) or type(exc).__name__,
+                getattr(exc, "reason", None) or getattr(exc, "status", None) or type(exc).__name__,
             )
     elif job:
         await process(db, b, job)
@@ -315,6 +341,7 @@ async def tick(db, b, step):
 
 
 async def collect(b):
+    background.set(True)
     step = 0
     while True:
         try:
@@ -327,6 +354,7 @@ async def collect(b):
                 raise OSError("Low free space")
             with closing(connect()) as db:
                 delay = await tick(db, b, step)
+                delay = max(delay, 5 * b.http.codal.factor)
             step += 1
         except Exception as exc:
             log.warning("codal collector paused reason=%s", type(exc).__name__)

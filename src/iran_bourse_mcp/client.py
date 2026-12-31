@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .metrics import request_started
+from .pacing import Pacer, official, retry_seconds
 
 # httpx logs every request at INFO, which would drown MCP/stdio and CLI output.
 for _name in ("httpx", "httpcore"):
@@ -36,10 +37,13 @@ NETWORK_HINT = (
 class UpstreamError(RuntimeError):
     """The upstream server could not give us usable data."""
 
-    def __init__(self, message: str, *, status: int | None = None, url: str | None = None):
+    def __init__(self, message: str, *, status: int | None = None, url: str | None = None,
+                 reason: str | None = None, retry_after: int = 0):
         super().__init__(message)
         self.status = status
         self.url = url
+        self.reason = reason
+        self.retry_after = retry_after
 
 
 class NotAvailable(UpstreamError):
@@ -60,6 +64,7 @@ class Http:
         self._timeout = timeout or float(os.environ.get("IRAN_BOURSE_TIMEOUT", "45"))
         self._proxy = proxy or os.environ.get("IRAN_BOURSE_PROXY") or None
         self._sem = asyncio.Semaphore(concurrency)
+        self.codal = Pacer()
         self._cache: OrderedDict[str, tuple[float, Any, int]] = OrderedDict()
         self._cache_bytes = 0
         self._cooldown: dict[str, float] = {}  # host -> monotonic time until which it is rate-limiting us
@@ -78,7 +83,7 @@ class Http:
                 },
                 "timeout": httpx.Timeout(self._timeout, connect=15.0),
                 "follow_redirects": True,
-                "event_hooks": {"request": [request_started]},
+                "event_hooks": {"request": [self.codal.before, request_started], "response": [self.codal.headers]},
             }
             if self._transport is not None:
                 kwargs["transport"] = self._transport
@@ -158,13 +163,31 @@ class Http:
                             if location in allowed:
                                 response = await client.get("https://www.codal.ir" + location, follow_redirects=False)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if official(host):
+                    self.codal.outcome(host, type(exc).__name__)
                 last_error = exc
                 await asyncio.sleep(0.5 * (2**attempt))
                 continue
 
             status = response.status_code
+            if official(host) and (status in (403,429) or (status>=400 and response.headers.get("retry-after"))):
+                raise UpstreamError(f"Codal HTTP {status} from {host}", status=status,
+                                    reason=f"http_{status}", retry_after=retry_seconds(response.headers.get("retry-after")) or 0)
             if status == 200:
-                data = self._decode(response, as_json, url)
+                try:
+                    data = self._decode(response, as_json, url)
+                except UpstreamError:
+                    if official(host):
+                        if "captcha" in response.text.lower() or "کد امنیتی" in response.text:
+                            self.codal.outcome(host,"captcha",300)
+                            raise UpstreamError("Codal search CAPTCHA", status=429, reason="captcha",retry_after=300) from None
+                        self.codal.outcome(host,"invalid_json")
+                    raise
+                if official(host) and as_json:
+                    if isinstance(data,dict) and data.get("IsAttacker"):
+                        self.codal.outcome(host,"search_denied",300)
+                        raise UpstreamError("Codal refused search",status=403,reason="search_denied",retry_after=300)
+                    self.codal.outcome(host,"valid")
                 self._cache_put(key, data, ttl, len(response.content))
                 return data
             if status == 204:

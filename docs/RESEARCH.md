@@ -1,5 +1,13 @@
 # Research extension
 
+## Codal traffic
+
+Check `research_health.codal_traffic` for per-host HTTP counts, interactive and background requests, cooldowns and the current gap. Counters reset on process restart. The last 50 outcomes measure response acceptance. Verify extracted tables separately. Redirect hops count as requests.
+
+Search and file reads share one queue per client. Waiting interactive work goes first after the current operation finishes. A 429 stops retries and pauses that host for at least 60 seconds or longer if requested by Retry-After. CAPTCHA detection pauses access for five minutes. No challenge response is submitted. Backoff can reach eight times the configured gap and halves after 20 consecutive successes.
+
+The collector retries previously failed report PDFs and Excel exports once under the revised reader. It accepts a known ASP.NET error trailer only after checking PDF end markers and the cross-reference offset. For Office HTML exports, table names and cell addresses refer to the exported tables in document order.
+
 Use market_watch(detail="census", limit=700) separately for bourse stocks, fara stocks and base. Record all pages and check truncated. Normal mode requires TSETMC NO and excludes NS per the screening policy. Check conflicts against trading_status. This feed cannot certify inactive listings.
 
 real_legal_flow accepts a list of up to five symbols plus sessions, an array of up to 21 consecutive exchange dates YYYY-MM-DD newest first. The caller supplies the calendar. Calculate daily values from published TSETMC history. Missing sessions interrupt rolling windows. Use 21 dates for today's buyer per-capita divided by the median of 20 earlier observations. The Portainer volume stores validated requested records. Refresh on demand after one hour for recent dates and seven days for older dates. No scheduled upstream sweep.

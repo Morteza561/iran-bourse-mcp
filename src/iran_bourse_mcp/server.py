@@ -152,6 +152,7 @@ async def research_health() -> dict:
         **await asyncio.to_thread(evidence.health),
         "collector_running": bool(_collector and not _collector.done()),
         "interactive": metrics.summary(),
+        "codal_traffic": svc().http.codal.report(),
     }
 
 

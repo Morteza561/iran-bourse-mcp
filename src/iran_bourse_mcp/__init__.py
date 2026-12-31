@@ -1,3 +1,3 @@
 """iran-bourse-mcp: Tehran Stock Exchange (TSETMC) and Codal data for AI agents."""
 
-__version__ = "0.6.0+research.8"
+__version__ = "0.6.0+research.9"
