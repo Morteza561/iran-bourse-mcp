@@ -219,3 +219,59 @@ async def test_search_cooldown_does_not_block_known_reports(tmp_path, monkeypatc
         await e.tick(db, b, 3)
     assert b.api.codal_search.await_count == 1 and b.codal_letter.await_count == 1
     assert e.health()["documents"][0]["indexed"] == 1
+
+
+async def test_busy_queue_shares_turns_and_skips_blocked_jobs(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "queue.db"))
+    b = AsyncMock()
+    b.api.codal_search.return_value = dict(Letters=[], Page=1, Total=0)
+    with closing(e.connect()) as db:
+        with db:
+            for trace in range(1, 21):
+                e.register(db, dict(ROW, TracingNo=trace), ROW["PublishDateTime"])
+            for part in ("files", "sheet:0", "excel", "pdf:0:1", "pdf:12:1"):
+                e.enqueue(db, 1, part, 3)
+        assert await e.tick(db, b, 0) == (5, 0)  # Discovery keeps the next document turn.
+        selected = []
+        for turn in range(10):
+            trace, part, _ = e.next_document(db, 20, turn)
+            selected.append(part)
+            db.execute("UPDATE evidence SET payload='{}' WHERE trace=? AND part=?", (trace, part))
+        assert selected.count("report") == 5
+        assert set(selected) == {"report", "files", "sheet:0", "excel", "pdf:0:1", "pdf:12:1"}
+        e.enqueue(db, 2, "sheet:1", 3)
+        e.enqueue(db, 3, "sheet:2", 3)
+        db.execute("UPDATE evidence SET retry=30 WHERE part='sheet:1'")
+        db.execute("UPDATE evidence SET attempts=3 WHERE part='sheet:2'")
+        assert e.next_document(db, 20, 1)["part"] == "report"
+        assert e.next_document(db, 30, 1)["part"] == "sheet:1"
+        db.execute("INSERT INTO collection_state VALUES(1,40)")
+        assert e.next_document(db, 30, 1) is None
+
+
+def test_health_counts_files_only_after_all_clean_pages(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    with closing(e.connect()) as db, db:
+        db.executemany(
+            """INSERT INTO evidence(trace,part,payload,error,updated)
+            VALUES(?,?,?,?,CAST(strftime('%s','now') AS INTEGER))""",
+            [
+                (1, "pdf:0:1", '{"pages":2}', None),
+                (2, "pdf:0:1", '{"pages":1}', "index_limit"),
+                (3, "pdf:0:1", None, "404"),
+                (4, "pdf:0:1", '{"pages":1}', None),
+                (1, "pdf:12:1", '{"pages":2}', None),
+                (1, "pdf:12:2", '{"pages":2}', None),
+                (1, "pdf:2:1", '{"pages":2}', None),
+                (1, "pdf:2:2", '{"pages":3}', None),
+            ],
+        )
+    health = e.health()
+    assert health["pdf_files"] == [
+        dict(kind="attachment", known=2, started=2, complete=1),
+        dict(kind="report_pdf", known=4, started=3, complete=1),
+    ]
+    assert {d["kind"]: d["clean_last_hour"] for d in health["documents"]} == {
+        "attachment": 4,
+        "report_pdf": 2,
+    }

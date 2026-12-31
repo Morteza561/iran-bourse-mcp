@@ -269,7 +269,41 @@ async def process(db, b, job):
         log.warning("codal collection trace=%s part=%s reason=%s", trace, part, reason)
 
 
-async def tick(db, b, step):
+# A None turn serves the oldest eligible job, including predecessor lookups.
+DOCUMENT_TURNS = (
+    "report",
+    "sheet",
+    "report",
+    "excel",
+    "report_pdf",
+    "report",
+    "files",
+    "report",
+    "attachment",
+    None,
+)
+
+PART_KIND = """CASE WHEN part LIKE 'pdf:0:%' THEN 'report_pdf'
+    WHEN part LIKE 'pdf:%' THEN 'attachment'
+    WHEN part LIKE 'sheet:%' THEN 'sheet' ELSE part END"""
+
+
+def next_document(db, now, turn):
+    kind = DOCUMENT_TURNS[turn % len(DOCUMENT_TURNS)]
+    return db.execute(
+        f"""SELECT trace,part,raw FROM evidence JOIN filings USING(trace)
+        WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable'))
+        AND retry<=:now AND attempts<3
+        AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>:now)
+        ORDER BY CASE WHEN :kind IS NULL THEN evidence.rowid
+                      WHEN {PART_KIND}=:kind THEN 0 ELSE 1 END,
+                 CASE WHEN error='truncated' THEN -1 ELSE priority END,
+                 published DESC, evidence.rowid LIMIT 1""",
+        {"now": now, "kind": kind},
+    ).fetchone()
+
+
+async def tick(db, b, step, document_turn=0):
     now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
     today = tehran_now().date()
     with db:
@@ -310,15 +344,8 @@ async def tick(db, b, step):
         if not last or now - last >= 15
         else None
     )
-    job = db.execute(
-        """SELECT trace,part,raw FROM evidence JOIN filings USING(trace)
-        WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable'))
-        AND retry<=? AND attempts<3
-        AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>?)
-        ORDER BY CASE WHEN error='truncated' THEN -1 WHEN ? THEN evidence.rowid ELSE priority END, published DESC LIMIT 1""",
-        (now, now, step % 5 == 4),
-    ).fetchone()
-    if scan and (not job or step % 3 == 0):
+    job = None if scan and step % 3 == 0 else next_document(db, now, document_turn)
+    if scan and not job:
         try:
             await discover(db, b, *scan)
         except (UpstreamError, ValueError, KeyError, TypeError) as exc:
@@ -335,14 +362,13 @@ async def tick(db, b, step):
             )
     elif job:
         await process(db, b, job)
-    else:
-        return 15
-    return 5
+    return (5 if scan or job else 15), document_turn + int(job is not None)
 
 
 async def collect(b):
     background.set(True)
     step = 0
+    document_turn = 0
     while True:
         try:
             if (
@@ -353,7 +379,7 @@ async def collect(b):
             ):
                 raise OSError("Low free space")
             with closing(connect()) as db:
-                delay = await tick(db, b, step)
+                delay, document_turn = await tick(db, b, step, document_turn)
                 delay = max(delay, 5 * b.http.codal.factor)
             step += 1
         except Exception as exc:
@@ -378,11 +404,34 @@ def health():
             ]
             result["documents"] = [
                 dict(r)
-                for r in db.execute("""SELECT
-                CASE WHEN part LIKE 'pdf:0:%' THEN 'report_pdf' WHEN part LIKE 'pdf:%' THEN 'attachment'
-                WHEN part LIKE 'sheet:%' THEN 'sheet' ELSE part END kind,
-                count(*) total,count(payload) AS [indexed],count(error) issues,sum(attempts>=3) exhausted,
-                max(updated) last_attempt FROM evidence GROUP BY kind""")
+                for r in db.execute(
+                    f"""SELECT {PART_KIND} kind,
+                    count(*) total,count(payload) AS [indexed],count(error) issues,
+                    sum(attempts>=3) exhausted, max(updated) last_attempt,
+                    count(*) FILTER (WHERE payload IS NOT NULL AND error IS NULL
+                        AND updated BETWEEN ? AND ?) clean_last_hour
+                    FROM evidence GROUP BY kind""",
+                    (now - 3600, now),
+                )
+            ]
+            # Pages are queued incrementally. A fully drained queue need not mean a full PDF.
+            result["pdf_files"] = [
+                dict(r)
+                for r in db.execute("""WITH pages AS (
+                    SELECT trace, substr(part,5,instr(substr(part,5),':')-1) AS file_id,
+                        CAST(substr(part,5+instr(substr(part,5),':')) AS INTEGER) AS page_no,
+                        CASE WHEN json_valid(payload) THEN json_extract(payload,'$.pages') END AS pages,
+                        error
+                    FROM evidence WHERE part LIKE 'pdf:%'
+                ), files AS (
+                    SELECT trace,file_id,count(pages) AS indexed_pages,
+                        count(*)=count(pages) AND min(pages)=max(pages) AND max(pages)=count(*)
+                        AND min(page_no)=1 AND max(page_no)=count(*) AND count(error)=0 AS complete
+                    FROM pages GROUP BY trace,file_id
+                )
+                SELECT CASE file_id WHEN '0' THEN 'report_pdf' ELSE 'attachment' END kind,
+                    count(*) known, sum(indexed_pages>0) started, sum(complete) complete
+                FROM files GROUP BY kind""")
             ]
             result["examples"] = [
                 dict(r)
