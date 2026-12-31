@@ -127,6 +127,30 @@ Symbol = Annotated[str, Field(description="Persian symbol such as 'فولاد', 
 
 
 @tool()
+async def event_study(
+    signals: dict[str, list[str]],
+    benchmark: Symbol,
+    sessions: Annotated[int, Field(ge=1, le=60)] = 5,
+    buy_bps: Annotated[float, Field(ge=0, lt=10000)] = 0,
+    sell_bps: Annotated[float, Field(ge=0, lt=10000)] = 0,
+    min_value_rial: Annotated[int, Field(ge=0)] = 0,
+) -> dict:
+    """مطالعه رویداد و آزمون تاریخی. Map up to 20 ISO publication or signal dates to lists of symbols known then, 60 observations total. Use publication day in Tehran, never fiscal period end. Compare next observed open through N-session close with a benchmark instrument. Indicative only. Costs in basis points."""
+    from . import snapshot
+
+    if not 1 <= len(signals) <= 20 or not all(signals.values()) or sum(map(len, signals.values())) > 60:
+        raise InputError("Use 1–20 populated dates with at most 60 observations.")
+    try:
+        if any(dt.date.fromisoformat(d).isoformat() != d for d in signals):
+            raise ValueError
+    except ValueError as exc:
+        raise InputError("Use YYYY-MM-DD.") from exc
+    if not os.getenv("IRAN_BOURSE_SNAPSHOT"):
+        return {"status": "disabled"}
+    return await asyncio.to_thread(snapshot.event_study, signals, benchmark, sessions, buy_bps, sell_bps, min_value_rial)
+
+
+@tool()
 async def portfolio_risk(
     weights: dict[str, float],
     end_date: str,

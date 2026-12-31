@@ -240,3 +240,44 @@ def portfolio(weights, end, sessions):
     if missing:
         return {"status": "incomplete", "missing_dates": missing}
     return {"status": "ok", "dates": dates[::-1], **shape.portfolio_risk(weights, returns)}
+
+
+def event_study(signals, benchmark, sessions, buy_bps, sell_bps, minimum):
+    from statistics import fmean
+
+    from . import shape
+
+    periods, excess = [], []
+    with _reader(benchmark) as (db, ref):
+        first = db.execute("SELECT min(date) FROM daily_prices WHERE value>0 AND volume>0").fetchone()[0]
+        codes = {symbol: _resolve(db, symbol).ins_code for group in signals.values() for symbol in group}
+        for day, symbols in sorted(signals.items()):
+            if len({codes[s] for s in symbols}) != len(symbols):
+                raise UpstreamError("Duplicate event instrument.")
+            dates = [r[0] for r in db.execute(
+                "SELECT DISTINCT date FROM daily_prices WHERE date>? AND value>0 AND volume>0 ORDER BY date LIMIT ?",
+                (day, sessions))]
+            period = {"signal_date": day, "requested": len(symbols)}
+            periods.append(period)
+            if not first or day < first or len(dates) < sessions:
+                period["status"] = "outside_coverage"
+                continue
+            observations = []
+            for code in [ref.ins_code, *(codes[s] for s in symbols)]:
+                series = {d: row for d, *row in db.execute(
+                    "SELECT date,open,close,yesterday,value FROM daily_prices WHERE ins_code=? AND date BETWEEN ? AND ?",
+                    (code, dates[0], dates[-1]))}
+                observations.append(shape.event_window(series, dates, buy_bps, sell_bps, minimum))
+            baseline, *rows = observations
+            period.update(entry=dates[0], exit=dates[-1], benchmark=baseline,
+                          rows=[dict(row, symbol=s) for s, row in zip(symbols, rows, strict=True)])
+            if any(x["status"] != "indicative" for x in observations):
+                period["status"] = "incomplete"
+                continue
+            avg = fmean(r["estimated_net_pct"] for r in rows)
+            excess.append(avg - baseline["estimated_net_pct"])
+            period.update(status="indicative", estimated_net_mean_pct=round(avg, 5),
+                          estimated_excess_pp=round(excess[-1], 5))
+    return {"periods": periods, "paired_periods": len(excess), "benchmark_symbol": benchmark,
+            "estimated_mean_excess_pp": round(fmean(excess), 5) if excess else None,
+            "note": "User-supplied signal dates and universe. Next observed open to final close with reference adjustments and specified fees. No fill or queue verification. Complete equal-weight cohorts only. Windows may overlap. No compounding across periods."}

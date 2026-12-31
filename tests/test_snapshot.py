@@ -87,3 +87,14 @@ def test_buy_hold_drawdown_includes_initial_loss():
     assert result["estimated_max_drawdown_pct"] == -10
     assert result["estimated_return_pct"] == 0
     assert result["pairs"][0]["estimated_correlation"] is None
+
+
+def test_forward_window_costs_and_gaps():
+    from iran_bourse_mcp import shape
+
+    series = {"a": (100, 110, 90, 200), "b": (50, 55, 55, 300)}
+    result = shape.event_window(series, ["a", "b"], 100, 100, 0)
+    assert result["estimated_gross_pct"] == 10
+    assert result["estimated_net_pct"] == pytest.approx((1.1*99/101-1)*100)
+    assert shape.event_window(series, ["a", "b"], 0, 0, 201)["status"] == "below_turnover"
+    assert shape.event_window(series, ["a", "c"], 0, 0, 0)["status"] == "missing_session"

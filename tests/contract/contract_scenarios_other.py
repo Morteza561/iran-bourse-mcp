@@ -211,3 +211,8 @@ def _daily(run):
 @scenario("portfolio_risk", "portfolio_risk", weights={"46348559193224090": 1.0}, end_date="2026-11-25")
 def _portfolio(run):
     assert run.out["status"] in {"disabled", "ok", "incomplete", "insufficient_sessions"}
+
+
+@scenario("event_study", "event_study", signals={"2026-11-25": ["فولاد"]}, benchmark="فملی")
+def _events(run):
+    assert run.out.get("status") == "disabled" or run.out["periods"]

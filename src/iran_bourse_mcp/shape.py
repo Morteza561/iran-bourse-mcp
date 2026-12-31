@@ -1542,3 +1542,21 @@ def portfolio_risk(weights, returns):
             "estimated_max_drawdown_pct": _r(drawdown*100, 4),
             "estimated_contributions_pp": {k: _r((positions[k]-weights[k])*100, 4) for k in weights},
             "pairs": pairs, "note": "Buy and hold from initial weights. Compounded closing / yesterday reference prices. No fees or slippage. Daily sample volatility. No annualization."}
+
+
+def event_window(series, dates, buy_bps, sell_bps, minimum):
+    import math
+
+    if any(d not in series for d in dates):
+        return {"status": "missing_session"}
+    prices = [series[d] for d in dates]
+    if any((v or 0) <= 0 or (c or 0) <= 0 for _, c, _, v in prices):
+        return {"status": "inactive"}
+    if min(prices[0][3], prices[-1][3]) < minimum:
+        return {"status": "below_turnover"}
+    if (prices[0][0] or 0) <= 0 or any((p[2] or 0) <= 0 for p in prices[1:]):
+        return {"status": "missing_reference"}
+    gross = prices[0][1] / prices[0][0] * math.prod(p[1] / p[2] for p in prices[1:])
+    net = gross * (10000-sell_bps) / (10000+buy_bps)
+    return {"status": "indicative", "estimated_gross_pct": round(100*(gross-1), 5),
+            "estimated_net_pct": round(100*(net-1), 5)}

@@ -8,7 +8,7 @@ from iran_bourse_mcp.glossary import lookup
 from iran_bourse_mcp.server import mcp
 
 EXPECTED = {
-    "portfolio_risk", "research_health", "historical_universe", "daily_research", "codal_evidence", "codal_archive_search",
+    "portfolio_risk", "event_study", "research_health", "historical_universe", "daily_research", "codal_evidence", "codal_archive_search",
     "market_status", "market_overview", "indices", "market_watch", "top_movers", "industry_summary",
     "index_contributors", "market_snapshot", "market_holder_moves", "supervisor_messages", "search_symbol",
     "symbol_overview", "quote", "order_book", "order_book_history", "trades", "trade_summary",
