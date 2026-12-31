@@ -181,12 +181,12 @@ def main(argv: list[str] | None = None) -> None:
     import os
 
     from .server import mcp
-    if os.getenv("IRAN_BOURSE_SEED_SNAPSHOT") == "1" and os.getenv("IRAN_BOURSE_SNAPSHOT"):
+    if os.getenv("IRAN_BOURSE_SNAPSHOT") and "1" in (os.getenv("IRAN_BOURSE_SEED_SNAPSHOT"), os.getenv("IRAN_BOURSE_SYNC")):
         from pathlib import Path
         from threading import Thread
 
-        from .snapshot import seed
-        Thread(target=seed, args=(Path(os.environ["IRAN_BOURSE_SNAPSHOT"]),), daemon=True).start()
+        from .archive_sync import maintain
+        Thread(target=maintain, args=(Path(os.environ["IRAN_BOURSE_SNAPSHOT"]),), daemon=True).start()
 
     transport = getattr(args, "transport", "stdio")
     if transport == "stdio":

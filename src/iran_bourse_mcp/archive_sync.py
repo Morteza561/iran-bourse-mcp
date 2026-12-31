@@ -1,0 +1,201 @@
+"""Single writer for the existing Tehran Stocks database, independent of GitHub after seed."""
+
+import asyncio
+import datetime as dt
+import logging
+import os
+import sqlite3
+from contextlib import closing
+
+from . import shape, snapshot
+from .api import TseApi
+from .client import Http, UpstreamError
+from .dates import TEHRAN_UTC_OFFSET, previous_trading_day, tehran_now
+
+log = logging.getLogger(__name__)
+PRICE = "open high low close last yesterday volume value trade_count".split()
+FLOW = [
+    f"{s}_{k}_{m}"
+    for m in ("volume", "count", "value")
+    for s in ("buy", "sell")
+    for k in ("i", "n")
+]
+
+
+def _write(db, table, columns, code, rows):
+    names = ",".join(columns)
+    values = ",".join("?" for _ in columns)
+    updated = ",".join("excluded." + k for k in columns)
+    before = db.total_changes
+    db.executemany(
+        f"""INSERT INTO {table}(ins_code,date,{names}) VALUES(?,?,{values})
+        ON CONFLICT(ins_code,date) DO UPDATE SET ({names})=({updated})
+        WHERE ({names}) IS NOT ({updated})""",
+        ((code, day, *v) for day, v in rows.items()),
+    )
+    return db.total_changes - before
+
+
+def merge(db, code, start, end, bars, clients):
+    prices = shape.archive_rows(code, bars, start, end)
+    flows = shape.archive_rows(code, clients, start, end, flows=True)
+    if not prices:
+        raise ValueError("empty price history")
+    valid = {d: v for d, v in flows.items() if shape.consistent_flow(prices.get(d), v)}
+    gaps = {d for d, v in prices.items() if v[8] and d not in valid} | (
+        flows.keys() - prices.keys()
+    )
+    with db:
+        # A partial correction must never invalidate a previously reconciled pair.
+        for day, v in list(prices.items()):
+            if not v[8]:
+                old = db.execute(
+                    "SELECT trade_count FROM daily_prices WHERE ins_code=? AND date=?", (code, day)
+                ).fetchone()
+                if old:
+                    prices.pop(day)
+                    if old[0]:
+                        gaps.add(day)
+        for day in gaps:
+            if db.execute(
+                "SELECT 1 FROM client_types WHERE ins_code=? AND date=?", (code, day)
+            ).fetchone():
+                prices.pop(day, None)
+        p = _write(db, "daily_prices", PRICE, code, prices)
+        c = _write(db, "client_types", FLOW, code, valid)
+    return p, c, sorted(gaps)
+
+
+def schedule(db, target, watch, active):
+    """Persist progress across restarts. Rotate through suspended and less active instruments."""
+    known = {row[0] for row in db.execute("SELECT ins_code FROM instruments")}
+    codes = {str(r["insCode"]) for r in active if r.get("buy_I_Volume") or r.get("buy_N_Volume")}
+    turnover = {}
+    if not codes or not watch:
+        raise ValueError("missing market feed")
+    with db:
+        for row in watch:
+            code = str(row["insCode"])
+            if not code.isascii() or not code.isdigit():
+                continue
+            if row.get("ztt"):
+                codes.add(code)
+                turnover[code] = row.get("qtc") or 0
+            if code not in known and code in codes and row.get("lva") and row.get("lvc"):
+                db.execute(
+                    "INSERT OR IGNORE INTO instruments(ins_code,symbol,name,flow) VALUES(?,?,?,?)",
+                    (code, row["lva"], row["lvc"], row.get("flow")),
+                )
+                known.add(code)
+        codes &= known
+        if not codes:
+            raise ValueError("no matching market instruments")
+        extra = db.execute(
+            """SELECT ins_code FROM instruments LEFT JOIN sync_queue USING(ins_code)
+                              WHERE target IS NULL OR target<? ORDER BY target,ins_code LIMIT 125""",
+            (target,),
+        )
+        work = [(c, target, -turnover.get(c, 0)) for c in codes] + [
+            (c, target, 1) for (c,) in extra if c not in codes
+        ]
+        db.executemany(
+            """INSERT INTO sync_queue(ins_code,target,priority) VALUES(?,?,?)
+           ON CONFLICT(ins_code) DO UPDATE SET target=excluded.target,priority=excluded.priority,attempts=0""",
+            work,
+        )
+    log.info("archive scheduled target=%s active=%d queued=%d", target, len(codes), len(work))
+
+
+async def batch(db, api, target):
+    db.execute("""CREATE TABLE IF NOT EXISTS sync_queue(
+        ins_code TEXT PRIMARY KEY, target TEXT, priority INTEGER, attempts INTEGER DEFAULT 0,
+        since TEXT DEFAULT '2026-11-25', retry INTEGER DEFAULT 0)""")
+    end = target.isoformat()
+    if not db.execute("SELECT 1 FROM sync_queue WHERE target=?", (end,)).fetchone():
+        watch = await api.market_watch_all()
+        await asyncio.sleep(2)
+        schedule(db, end, watch, await api.client_type_all())
+    queue = db.execute(
+        """SELECT ins_code,since,priority FROM sync_queue
+        WHERE attempts<3 AND retry<=? ORDER BY attempts,priority,target,ins_code LIMIT 40""",
+        (int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp()),),
+    ).fetchall()
+    prices = flows = failures = 0
+    for code, since, priority in queue:
+        start = dt.date.fromisoformat(since) - dt.timedelta(days=7)
+        days = (target - start).days
+        try:
+            await asyncio.sleep(2)
+            bars = await api.daily_prices(code, 0 if days > 180 else max(days + 5, 10))
+            await asyncio.sleep(2)
+            clients = await api.client_type_history_all(code)
+            p, c, gaps = merge(db, code, start.isoformat(), end, bars, clients)
+            prices += p
+            flows += c
+            if priority <= 0 and not any(
+                str(b["dEven"]) == target.strftime("%Y%m%d") for b in bars
+            ):
+                gaps.append(end)
+            if gaps:
+                log.warning("archive incomplete code=%s first=%s gaps=%d", code, gaps[0], len(gaps))
+        except (UpstreamError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            log.warning(
+                "archive failed code=%s reason=%s status=%s",
+                code,
+                type(exc).__name__,
+                getattr(exc, "status", None),
+            )
+            if getattr(exc, "status", None) in (403, 429):
+                raise
+            gaps = [since]
+        failures += bool(gaps)
+        with db:
+            db.execute(
+                """UPDATE sync_queue SET since=?,attempts=CASE WHEN ? THEN attempts+1 ELSE 3 END,
+                          retry=? WHERE ins_code=?""",
+                (
+                    min(gaps) if gaps else end,
+                    bool(gaps),
+                    int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+                    + 1800
+                    if gaps
+                    else 0,
+                    code,
+                ),
+            )
+        if failures >= 5 and not prices and not flows:
+            return 900
+    if queue:
+        log.info(
+            "archive target=%s batch=%d prices=%d flows=%d incomplete=%d",
+            end,
+            len(queue),
+            prices,
+            flows,
+            failures,
+        )
+    return 15 if queue else 600
+
+
+async def _run(path):
+    while True:
+        delay = 900
+        http = Http(timeout=15, concurrency=1, max_cache_entries=2)
+        try:
+            now = tehran_now()
+            target = previous_trading_day(now.date() + dt.timedelta(days=int(now.hour >= 19)))
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                delay = await batch(db, TseApi(http), target)
+        except Exception:
+            log.exception("archive paused for 15 minutes")
+        finally:
+            await http.aclose()
+        await asyncio.sleep(delay)
+
+
+def maintain(path):
+    if os.getenv("IRAN_BOURSE_SEED_SNAPSHOT") == "1":
+        snapshot.seed(path)
+    if os.getenv("IRAN_BOURSE_SYNC") == "1" and path.is_file():
+        asyncio.run(_run(path))

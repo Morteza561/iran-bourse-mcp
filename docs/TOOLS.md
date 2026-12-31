@@ -532,7 +532,7 @@ List official Codal attachments (پیوست‌های اطلاعیه), or view on
 | `tracing_no`* | integer | Codal tracing number from codal_filings |
 | `index` | integer | Omit to list supporting files. Choose a listed PDF index to view one page. |
 | `page` | integer | PDF page, starting at 1 (default `1`) |
-| `extract_text` | boolean | Return searchable native or Persian/English OCR text with the image. Verify figures visually. (default `True`) |
+| `extract_text` | boolean | Return page text and image. If is_ocr=true, use text only for discovery and re-read the image for material claims and figures. (default `True`) |
 
 ### `codal_company`
 

@@ -1,0 +1,96 @@
+import datetime as dt
+import sqlite3
+from contextlib import closing
+from unittest.mock import AsyncMock
+
+import pytest
+
+from iran_bourse_mcp import archive_sync as sync
+from iran_bourse_mcp.client import UpstreamError
+
+
+@pytest.fixture
+def db():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE instruments(ins_code TEXT PRIMARY KEY, symbol, name, flow)")
+        for table, fields in [("daily_prices", sync.PRICE), ("client_types", sync.FLOW)]:
+            conn.execute(
+                f"CREATE TABLE {table}(ins_code,date,{','.join(fields)},PRIMARY KEY(ins_code,date))"
+            )
+        yield conn
+
+
+BAR = dict(
+    insCode="1",
+    dEven=20261230,
+    priceFirst=10,
+    priceMax=12,
+    priceMin=9,
+    pClosing=11,
+    pDrCotVal=11,
+    priceYesterday=9,
+    qTotTran5J=10,
+    qTotCap=110,
+    zTotTran=3,
+)
+CLIENT = dict(
+    insCode="1",
+    recDate=20261230,
+    buy_I_Volume=2,
+    buy_N_Volume=8,
+    sell_I_Volume=3,
+    sell_N_Volume=7,
+    buy_I_Value=22,
+    buy_N_Value=88,
+    sell_I_Value=33,
+    sell_N_Value=77,
+    buy_I_Count=1,
+    buy_N_Count=1,
+    sell_I_Count=2,
+    sell_N_Count=1,
+)
+
+
+def test_merge(db):
+    def write(price, flow):
+        return sync.merge(
+            db, "1", "2026-12-01", "2026-12-30", [price, dict(BAR, dEven=20261231)], [flow]
+        )
+
+    assert write(BAR, CLIENT) == (1, 1, [])
+    assert write(BAR, CLIENT) == (0, 0, [])
+    assert write(dict(BAR, qTotCap=111), CLIENT) == (0, 0, ["2026-12-30"])
+    assert write(dict(BAR, qTotCap=111), dict(CLIENT, buy_I_Value=23, sell_N_Value=78)) == (
+        1,
+        1,
+        [],
+    )
+    with pytest.raises(ValueError):
+        write(BAR, dict(CLIENT, insCode="2"))
+    db.execute(
+        "CREATE TRIGGER fail BEFORE UPDATE ON client_types BEGIN SELECT RAISE(ABORT,'fail'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        write(BAR, CLIENT)
+    assert db.execute("SELECT value FROM daily_prices").fetchall() == [(111,)]
+
+
+async def test_resume_and_cooldown(db, monkeypatch):
+    monkeypatch.setattr(sync.asyncio, "sleep", AsyncMock())
+    api = AsyncMock()
+    api.market_watch_all.return_value = [
+        dict(insCode="1", lva="الف", lvc="شرکت", flow=1, ztt=3, qtc=110)
+    ]
+    api.client_type_all.return_value = [CLIENT]
+    api.daily_prices.return_value = [BAR]
+    api.client_type_history_all.side_effect = [UpstreamError("stop", status=429), [], [CLIENT]]
+    day = dt.date(2026, 12, 30)
+    with pytest.raises(UpstreamError):
+        await sync.batch(db, api, day)
+    await sync.batch(db, api, day)
+    assert db.execute("SELECT attempts FROM sync_queue").fetchone() == (1,)
+    db.execute("UPDATE sync_queue SET retry=0")
+    await sync.batch(db, api, day)
+    await sync.batch(db, api, day)
+    assert db.execute("SELECT buy_i_value FROM client_types").fetchall() == [(22,)]
+    assert api.daily_prices.await_count == 3 and api.market_watch_all.await_count == 1

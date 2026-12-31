@@ -79,8 +79,8 @@ class TseApi:
     async def closing_info(self, ins: str) -> dict:
         return await self._cdn(f"/ClosingPrice/GetClosingPriceInfo/{ins}", "closingPriceInfo", LIVE) or {}
 
-    async def daily_prices(self, ins: str) -> list[dict]:
-        return await self._cdn(f"/ClosingPrice/GetClosingPriceDailyList/{ins}/0", "closingPriceDaily", SHORT * 2) or []
+    async def daily_prices(self, ins: str, days: int = 0) -> list[dict]:
+        return await self._cdn(f"/ClosingPrice/GetClosingPriceDailyList/{ins}/{days}", "closingPriceDaily", SHORT * 2) or []
 
     async def closing_history(self, ins: str, deven: int) -> list[dict]:
         return await self._cdn(f"/ClosingPrice/GetClosingPriceHistory/{ins}/{deven}", "closingPriceHistory", HOUR) or []

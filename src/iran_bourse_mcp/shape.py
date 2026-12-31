@@ -23,6 +23,43 @@ from .text import ascii_digits, clean
 # --------------------------------------------------------------------------- helpers
 
 
+def archive_rows(code, rows, start, end, *, flows=False):
+    """Map dated TSETMC histories to Tehran Stocks column order. Never infer missing trades."""
+    fields = ("priceFirst priceMax priceMin pClosing pDrCotVal priceYesterday qTotTran5J qTotCap zTotTran").split()
+    if flows:
+        fields = [f"{side}_{kind}_{metric}" for metric in ("Volume", "Count", "Value")
+                  for side in ("buy", "sell") for kind in ("I", "N")]
+    result = {}
+    for row in rows:
+        raw = str(row["recDate" if flows else "dEven"])
+        if not (len(raw) == 8 and raw.isascii() and raw.isdigit()) or str(row["insCode"]) != code:
+            raise ValueError("invalid history identity")
+        day = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+        if not start <= day <= end:
+            continue
+        dt.date.fromisoformat(day)
+        values = [row[k] for k in fields]
+        if any(type(n) not in (int, float) or not 0 <= n < 2**63 or int(n) != n for n in values):
+            raise ValueError("invalid history number")
+        v = list(map(int, values))
+        if not flows:
+            if not any(v[6:]) and not any(v[:3]):
+                v[:3] = [v[3]] * 3  # Tehran Stocks convention for a zero-trade day
+            if not v[3] or (v[8] and not (0 < v[2] <= v[0] <= v[1] and v[2] <= v[4] <= v[1] and v[6] and v[7])):
+                raise ValueError("invalid price range")
+        if day in result and result[day] != v:
+            raise ValueError("conflicting duplicate")
+        result[day] = v
+    return result
+
+
+def consistent_flow(price, flow):
+    return bool(price and flow and price[7]
+                and sum(flow[:2]) == sum(flow[2:4]) == price[6]
+                and sum(flow[8:10]) == sum(flow[10:]) == price[7]
+                and all(not flow[i+8] or flow[i+4] for i in range(4)))
+
+
 def _f(value: Any) -> float | None:
     if value is None:
         return None
