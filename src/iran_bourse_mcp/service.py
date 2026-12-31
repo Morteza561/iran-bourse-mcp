@@ -1545,7 +1545,7 @@ class Bourse:
         if plan.kind in ("suspended", "supervision"):
             lists, missing = await self._status_lists(plan.supervision_lists)
             result = status.shape_supervision(lists, kind=plan.kind, symbol=plan.symbol, limit=plan.limit)
-            return {**result, "partial": bool(missing), "empty_or_unavailable_sources": missing}
+            return {**result, "partial": True, "empty_or_unavailable_sources": missing} if missing else result
         if plan.kind == "state_changes":
             return status.shape_state_changes(await self.api.state_log(plan.state_top or 200), limit=plan.limit)
         inst = await self._inst(plan.symbol or "")
