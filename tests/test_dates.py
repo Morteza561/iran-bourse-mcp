@@ -204,3 +204,14 @@ def test_parse_time_preserves_localized_and_compact_inputs():
     assert dates.parse_time("۹:۳۰:۱۵") == 93015
     assert dates.parse_time(930) == 93000
     assert dates.parse_time(None, default=123000) == 123000
+
+
+def test_equity_close_change_and_next_trading_day():
+    assert dates.day_status(dt.datetime(2026, 12, 28, 12, 31)) == "after_close"
+    assert dates.next_session(dt.datetime(2026, 12, 28, 14))["closes_at"] == "13:00"
+    assert dates.day_status(dt.datetime(2026, 12, 29, 12, 58)) == "open"
+    assert dates.day_status(dt.datetime(2026, 12, 29, 13, 0, 1)) == "after_close"
+    assert dates.equity_close(20261228, -30) == 120000
+    assert dates.equity_close(20261229, -30) == 123000
+    assert dates.equity_close(20261229, -5) == 125500
+    assert dates.equity_close(20261229, 5) == 130500

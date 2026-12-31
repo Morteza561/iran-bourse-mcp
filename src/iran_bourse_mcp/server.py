@@ -48,7 +48,7 @@ How to work:
   cement; trades and roll-ups) and energy_market (Iran Energy Exchange: oil, gas and petrochemical auctions, electricity). Their traded
   boards (certificates, forwards, funds, futures) are in top_lists and market_watch.
 - Prices and values are in RIAL. Dates accept Gregorian (2026-11-03) or Jalali (1405/08/12).
-- The market trades Saturday-Wednesday 09:00-12:30 Tehran time. Outside that, data is the last session.
+- Standard equities trade continuously Saturday-Wednesday 09:00-13:00 Tehran since 1405/10/08 (formerly 12:30). Other sessions and closing auctions differ.
 - Anything marked *estimate*/*estimated* is derived by this server, not published by the exchange.
 - Big payloads are summarised on purpose (trade_summary, order_book_history). Use trades with filters
   when you really need raw ticks.

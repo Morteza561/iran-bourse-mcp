@@ -344,7 +344,7 @@ def idle_market_note(day_status: str, traded_instruments: int, last_trading_day:
     else:
         why = "the live feed shows no trades (the market is closed today)"
     return (
-        f"Empty because {why}: the market trades Saturday to Wednesday 09:00-12:30 Tehran time, and the exchange "
+        f"Empty because {why}: regular equity trading starts Saturday to Wednesday at 09:00 Tehran time, and the exchange "
         "resets the day's live data before the open, so live lists stay empty until trading begins. This does not "
         f"mean the last session had none. The last trading day on the calendar was {last_trading_day} ({last_trading_jdate}); {hint}"
     )

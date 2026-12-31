@@ -467,7 +467,7 @@ def shape_index_intraday(rows: Sequence[dict] | None, index: dict, *, limit: int
     }
     notes = [
         "5-minute grid. value, change_pct, day_high and day_low are published; change_points is derived; time_of_high/low is the first grid time with that value.",
-        "The exchange keeps recalculating the index for a while after the 12:30 close, so late rows may differ slightly from the 12:30 value; the last row is the final value.",
+        "The exchange keeps recalculating the index for a while after the close, so late rows may differ slightly from the closing value; the last row is the final value.",
     ]
     if not started:
         notes.append("The session has not produced a price yet (pre-open): every row carries the previous close.")

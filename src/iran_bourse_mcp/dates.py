@@ -11,7 +11,13 @@ TEHRAN_UTC_OFFSET = dt.timedelta(hours=3, minutes=30)  # Iran has no DST since 2
 # Trading days: Saturday..Wednesday. Python: Monday=0 ... Sunday=6
 TRADING_WEEKDAYS = {5, 6, 0, 1, 2}
 OPEN_TIME = 90000
-CLOSE_TIME = 123000
+
+
+def equity_close(deven: int, minutes: int = 0) -> int:
+    """Continuous equity auction in Tehran, excluding separate closing auctions."""
+    end = 13 * 60 if deven >= 20261229 else 12 * 60 + 30
+    hour, minute = divmod(end + minutes, 60)
+    return hour * 10000 + minute * 100
 
 
 class DateError(ValueError):
@@ -293,7 +299,7 @@ def day_status(now_tehran: dt.datetime) -> str:
     hhmmss = now_tehran.hour * 10000 + now_tehran.minute * 100 + now_tehran.second
     if hhmmss < OPEN_TIME:
         return "before_open"
-    return "open" if hhmmss <= CLOSE_TIME else "after_close"
+    return "open" if hhmmss <= equity_close(from_date(day)) else "after_close"
 
 
 def next_session(now_tehran: dt.datetime) -> dict:
@@ -312,7 +318,7 @@ def next_session(now_tehran: dt.datetime) -> dict:
     return {
         **_day_entry(day),
         "opens_at": fmt_time(OPEN_TIME)[:5],
-        "closes_at": fmt_time(CLOSE_TIME)[:5],
+        "closes_at": fmt_time(equity_close(from_date(day)))[:5],
         "days_ahead": (day - today).days,
         "skipped_holidays": skipped,
     }

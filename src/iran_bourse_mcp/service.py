@@ -33,6 +33,7 @@ from .dates import (
     HOLIDAY_SOURCE,
     DateError,
     day_status,
+    equity_close,
     fmt_date,
     fmt_time,
     from_date,
@@ -64,8 +65,7 @@ CODAL_STATEMENTS = 6  # Codal letter type: financial statements (ن-۱۰)
 CODAL_MONTHLY = 58  # Codal letter type: monthly activity report (ن-۳۰)
 MAX_TABLE_ROWS = 160  # rows returned per Codal table
 SECTION_TIMEOUT = 8.0  # seconds an optional symbol_overview section may take before it is reported as unavailable
-SESSION_WINDOW = (83000, 123500)  # HHMMSS: pre-open through just after close
-SESSION_CLOSE = 123000
+PRE_OPEN = 83000
 
 
 class InputError(ValueError):
@@ -211,7 +211,7 @@ class Bourse:
             "is_trading_day": is_trading_day(today),
             "day_status": day_status(now),
             "within_session_hours": is_session_hours(now),
-            "session": "Saturday-Wednesday 09:00-12:30 Asia/Tehran, closed on official public holidays and on days the exchange closes without notice",
+            "session": f"Standard equities Saturday-Wednesday 09:00-{fmt_time(equity_close(from_date(today)))[:5]} Asia/Tehran, closed on official public holidays and on days the exchange closes without notice",
             "next_session": next_session(now),
             "upcoming_holidays": upcoming_holidays(today),
             "holiday_calendar": {
@@ -548,7 +548,7 @@ class Bourse:
             if key not in self._past_memo:
                 history = await self.api.best_limits_history(str(raw["insCode"]), deven, ttl=0)  # about 2.5 MB: reduced, not cached
                 snapshots = shape.reconstruct_book(history)
-                self._past_memo[key] = shape.queue_at_close(snapshots, upper, lower, close=SESSION_CLOSE, start=SESSION_WINDOW[0])
+                self._past_memo[key] = shape.queue_at_close(snapshots, upper, lower, close=equity_close(deven), start=PRE_OPEN, held_from=equity_close(deven, -30))
             return self._past_memo[key]
 
         closes = await asyncio.gather(*(close_of(*item) for item in books), return_exceptions=True)
@@ -611,9 +611,10 @@ class Bourse:
                 f"Past session: candidates are the instruments whose last trade that day was the day's {extreme} the previous "
                 "close, from the exchange's end-of-day table of the whole market (one request). Their official price limits of that "
                 "day are read (GetStaticThreshold); those whose last trade was at the limit are confirmed against the day's "
-                "order-book history (BestLimits/{insCode}/{date}) rebuilt up to 12:30:00. queue_* is the queue at the close "
+                "order-book history (BestLimits/{insCode}/{date}) rebuilt up to the standard equity close "
+                f"({fmt_time(equity_close(deven))}, other markets may differ). queue_* is the queue at the close "
                 "(book_time: the last order-book event before it); queue_since is when the final unbroken queue began (looked for "
-                "from 08:30, pre-open included); held_last_30_minutes: it held from 12:00 to the close. An instrument that did not "
+                "from 08:30, pre-open included); held_last_30_minutes: it held for the final 30 minutes. An instrument that did not "
                 "trade at all that day is not in the exchange's table and is not found."
             ),
             "units": "prices and values in rial, volumes in shares",
@@ -1061,13 +1062,13 @@ class Bourse:
             return {"instrument": inst.brief(), "date": fmt_date(deven), "snapshots_in_range": 0, "note": "No order-book events (holiday, suspended, or not traded)."}
         upper, lower = await self._limits(inst.ins_code, deven)
         snaps = shape.reconstruct_book(rows)
-        start = _time_arg(from_time) if from_time else SESSION_WINDOW[0]
-        end = _time_arg(to_time) if to_time else SESSION_WINDOW[1]
+        start = _time_arg(from_time) if from_time else PRE_OPEN
+        end = _time_arg(to_time) if to_time else equity_close(deven, 5)
         timeline = shape.book_timeline(
             snaps, upper, lower, start=start, end=end, step_seconds=_clamp(step_seconds, 5, 3600)
         )
         first_event, last_event = snaps[0]["time"], snaps[-1]["time"]
-        complete = last_event >= 122500
+        complete = last_event >= equity_close(deven, -5)
         return {
             "instrument": inst.brief(),
             "date": fmt_date(deven),
@@ -1082,7 +1083,7 @@ class Bourse:
             "window": {"from": fmt_time(start), "to": fmt_time(end)},
             **timeline,
             "note": "Snapshots are rebuilt from TSETMC's delta feed by carrying unchanged levels forward. "
-            "The default window covers pre-open and the session (08:30-12:35); pass from_time/to_time "
+            "The default window covers pre-open and the session (08:30 to five minutes after the continuous equity auction); pass from_time/to_time "
             "('00:00', '23:59') to include the out-of-session order entry that TSETMC also records.",
         }
 
