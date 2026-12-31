@@ -308,7 +308,11 @@ class Bourse:
             return [marketfeed.shape_market_row(r, industries=industries) for r in feed], "tsetmc"
         if not feed:
             return [shape.shape_watch_row(r) for r in await self.api.market_watch()], "tse-gateway"
-        static, gateway = await asyncio.gather(self.api.static_data(), self.api.market_watch(), return_exceptions=True)
+        static, gateway = await asyncio.gather(
+            asyncio.wait_for(self.api.static_data(), 3),
+            asyncio.wait_for(self.api.market_watch(), 3),
+            return_exceptions=True,
+        )
         industries = {} if isinstance(static, Exception) else marketfeed.industry_names(static)
         extras = {} if isinstance(gateway, Exception) else {g.get("instrumentId"): marketfeed.gateway_extras(g) for g in gateway}
         return [marketfeed.shape_market_row(r, industries=industries, gateway=extras.get(r.get("insID"))) for r in feed], "tsetmc"
@@ -2053,19 +2057,27 @@ class Bourse:
         """Letters of one company and type, newest period first; amended or audited re-issues replace earlier ones."""
         inst = await self._inst(symbol)
         rows: list[dict] = []
-        for page in range(1, pages + 1):
-            params: dict[str, Any] = {"Symbol": inst.symbol, "LetterType": letter_type, "PageNumber": page}
-            if length:
-                params["Length"] = length
-            data = await self.api.codal_search(**params)
-            letters = data.get("Letters") or []
-            rows += [r for r in letters if clean(r.get("Symbol")) == inst.symbol and r.get("HasHtml") and "Decision.aspx" in (r.get("Url") or "") and not r.get("IsEstimate")]
-            if len(letters) < 20 or len(rows) >= 40:
-                break
         # the search also lists the reports of subsidiaries filed under the parent's symbol: their titles end with
         # «(شرکت ...)» (and their report template says «زیرمجموعه», checked after reading). Keep the company's own reports.
         def own(r: dict) -> bool:
             return not re.search(r"\(شرکت[^)]*\)\s*$", cr.tidy(r.get("Title") or ""))
+
+        parents_only = False
+        for page in range(1, pages + 1):
+            params: dict[str, Any] = {"Symbol": inst.symbol, "LetterType": letter_type, "PageNumber": page}
+            if parents_only:
+                params["Childs"] = "false"
+            if length:
+                params["Length"] = length
+            data = await self.api.codal_search(**params)
+            letters = data.get("Letters") or []
+            if page == 1 and len(letters) >= 20 and not any(own(r) for r in letters):
+                parents_only = True
+                data = await self.api.codal_search(**params, Childs="false")
+                letters = data.get("Letters") or []
+            rows += [r for r in letters if clean(r.get("Symbol")) == inst.symbol and r.get("HasHtml") and "Decision.aspx" in (r.get("Url") or "") and not r.get("IsEstimate")]
+            if len(letters) < 20 or len(rows) >= 40:
+                break
         return inst, [r for r in rows if own(r)]
 
     @staticmethod

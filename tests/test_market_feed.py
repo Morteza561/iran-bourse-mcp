@@ -220,3 +220,19 @@ def test_orders_beyond_the_limits_do_not_break_a_queue_in_the_feed_either():
     sell = [level(1, 4000, 100, 1, 4090, 8_000_000, 90)]  # a bid below the 4,090 floor is next-session too
     flagged = M.shape_market_row(feed_row("y", "IRO1YYYY0001", "2", last=4090.0, py=4210.0, upper=4330.0, lower=4090.0, book=sell))
     assert flagged["at_lower_limit"] and flagged["sell_queue_probable"]
+
+
+async def test_optional_gateway_deadline(bourse, monkeypatch):
+    import asyncio
+
+    original = asyncio.wait_for
+    async def brief(coro, timeout):
+        return await original(coro, timeout / 100)
+
+    async def stalled():
+        await asyncio.sleep(2)
+
+    monkeypatch.setattr(asyncio, "wait_for", brief)
+    bourse.api.market_watch = stalled
+    result = await original(bourse.market_watch(), 1)
+    assert result["source"] == "tsetmc" and result["matched"] == 2

@@ -290,3 +290,18 @@ def test_generic_monthly_summary_of_an_insurer_and_an_investment_company():
         "rows": [{"label": "جمع", "values": [66477555, 191822, 66669377, 387017661]}]}
     m = cr._generic_monthly([{"title": "x", "columns": ["a"], "rows": []}, investor])
     assert (m["month_sales"], m["ytd_sales"], m["totals"]) == (191822, 66669377, None)
+
+
+async def test_parent_filing_hidden_by_subsidiaries():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from iran_bourse_mcp.service import Bourse
+
+    b = Bourse()
+    b._inst = AsyncMock(return_value=SimpleNamespace(symbol="X"))
+    parent = dict(Symbol="X", HasHtml=True, Url="/Reports/Decision.aspx", Title="X")
+    child = dict(parent, Title="X (شرکت Y)")
+    b.api.codal_search = AsyncMock(side_effect=[{"Letters": [child]*20}, {"Letters": [parent]}])
+    _, rows = await b._codal_letters("X", 6)
+    assert rows == [parent] and b.api.codal_search.call_args.kwargs["Childs"] == "false"
