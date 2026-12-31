@@ -37,4 +37,3 @@ async def test_offline_snapshot(tmp_path, monkeypatch):
     assert item["rows"][0]["net_flow_rial"] == 30 and not item["summary"]
     with pytest.raises(ValueError):
         snapshot._verify(path, "bad")
-

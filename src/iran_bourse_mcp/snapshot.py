@@ -111,4 +111,3 @@ def flow_rows(symbol: str, dates: list[str]):
                WHERE c.ins_code=? AND c.date BETWEEN ? AND ?""", (inst.ins_code, dates[-1], dates[0])
         )
         return inst, rows.fetchall()
-

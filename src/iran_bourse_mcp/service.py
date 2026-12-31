@@ -14,6 +14,7 @@ from typing import Any
 
 from . import (
     calendar_events,
+    codal_cache,
     commodity,
     derivatives,
     energy,
@@ -1708,7 +1709,7 @@ class Bourse:
             params["PageNumber"] = current
             data = await self.api.codal_search(**params)
             total, total_pages = data.get("Total"), data.get("Page")
-            self._remember_letters(data.get("Letters") or [])
+            await self._remember_letters(data.get("Letters") or [])
             page_letters = [shape.shape_codal_letter(r, CODAL_SITE) for r in data.get("Letters", [])]
             scanned += len(page_letters)
             pages_read += 1
@@ -1748,27 +1749,36 @@ class Bourse:
         }
 
     # ------------------------------------------------------------------ Codal letter contents
-    def _remember_letters(self, rows: list[dict]) -> None:
+    async def _remember_letters(self, rows: list[dict]) -> None:
         # Keep a day's listing handy for a screening run without evicting large cached reports.
+        records = []
         expires = time.monotonic() + 1800
         for row in rows:
             trace = row.get("TracingNo")
             if isinstance(trace, int) and row.get("Url"):
+                records.append((f"row:{trace}", row))
                 self._codal_rows[trace] = (expires, row)
                 self._codal_rows.move_to_end(trace)
                 if len(self._codal_rows) > 1024:
                     self._codal_rows.popitem(last=False)
+        await codal_cache.save(records, 7 * codal_cache.DAY)
 
     async def _codal_row(self, tracing_no: int) -> dict:
         cached = self._codal_rows.get(tracing_no)
         if cached and cached[0] > time.monotonic():
             return cached[1]
+        saved = await codal_cache.get(f"row:{tracing_no}")
+        if saved:
+            row, _ttl = saved
+            if isinstance(row, dict) and row.get("TracingNo") == tracing_no and row.get("Url"):
+                logging.getLogger(__name__).info("codal trace=%s kind=lookup cache=disk", tracing_no)
+                return row
         try:
             data = await self.api.codal_search(TracingNo=int(tracing_no))
         except UpstreamError as exc:
             logging.getLogger(__name__).warning("codal trace=%s kind=lookup status=%s", tracing_no, exc.status)
             raise
-        self._remember_letters(data.get("Letters") or [])
+        await self._remember_letters(data.get("Letters") or [])
         for row in data.get("Letters") or []:
             if row.get("TracingNo") == int(tracing_no):
                 return row
@@ -1796,6 +1806,52 @@ class Bourse:
                 logging.getLogger(__name__).warning("codal trace=%s index=%s page=%s render=%s", tracing_no, index, page, type(exc).__name__)
                 raise UpstreamError("PDF page unavailable. Check the page number, use the direct link or install poppler-utils.") from exc
         return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages}, image
+
+    async def codal_batch(self, traces: list[int]) -> dict:
+        """Read sequentially under the existing rate limiter. Return partial work before the proxy timeout."""
+        if not 1 <= len(traces) <= 5 or any(n <= 0 for n in traces):
+            raise InputError("Supply 1-5 positive tracking numbers.")
+        pending = list(dict.fromkeys(traces))
+        results = []
+        retry = []
+        deadline = time.monotonic() + 25
+        stopped = None
+        while pending:
+            trace = pending[0]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stopped = "time_budget"
+                break
+            try:
+                letter = await asyncio.wait_for(self.codal_letter(trace), timeout=remaining)
+            except asyncio.TimeoutError:
+                stopped = "time_budget"
+                break
+            except UpstreamError as exc:
+                if exc.status == 429:
+                    stopped = "rate_limited"
+                    break
+                retry.append(trace)
+                results.append({"tracing_no": trace, "status": "upstream_error", "http_status": exc.status})
+            except InputError:
+                results.append({"tracing_no": trace, "status": "not_found"})
+            else:
+                item = {key: letter.get(key) for key in ("tracing_no", "symbol", "title", "published", "has", "links")}
+                text = letter.get("text", "")
+                if text:
+                    item["text"] = text[:4000]
+                    item["status"] = "excerpt" if letter.get("truncated") or len(text) > 4000 else "text"
+                    item["references"] = letter.get("disclosure", {}).get("references", {})
+                elif letter.get("tables"):
+                    item["status"] = "tables_available"
+                    item["table_count"] = len(letter["tables"])
+                    item["sheet"] = letter.get("sheet")
+                else:
+                    item["status"] = "no_text"
+                results.append(item)
+            pending.pop(0)
+        return {"results": results, "retry": retry + pending, "stopped": stopped,
+                "note": "Main text only. Use single codal_letter for excerpts/tables and codal_attachment for supporting files. Retry pending numbers after cooldown."}
 
     async def codal_letter(self, tracing_no: int, sheet: int | None = None) -> dict:
         row = await self._codal_row(tracing_no)

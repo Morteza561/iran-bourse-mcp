@@ -16,6 +16,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
+from . import codal_cache
 from . import codal_reports as cr
 from .client import Http, UpstreamError
 
@@ -401,6 +402,22 @@ class TseApi:
         if cached is not None:
             _log.info("codal trace=%s kind=%s cache=hit elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
             return cached
+        saved = await codal_cache.get(key)
+        if saved:
+            raw, remaining = saved
+            try:
+                result = raw if pdf else raw.decode("utf8")
+                if pdf:
+                    if not result.startswith(b"%PDF-") or b"%%EOF" not in result[-1024:]:
+                        raise ValueError("incomplete PDF")
+                else:
+                    self._validate_page(result, kind, tracing_no)
+            except (ValueError, UpstreamError):
+                _log.warning("codal trace=%s kind=%s cache=rejected", tracing_no, kind)
+            else:
+                self.http._cache_put(key, result, min(remaining, STATIC), len(raw))
+                _log.info("codal trace=%s kind=%s cache=disk elapsed_ms=%d", tracing_no, kind, (time.monotonic() - started) * 1000)
+                return result
         # Codal answers bursts of report pages with a captcha («کد امنیتی») for several minutes: one page at a time, spaced
         if self._codal_lock is None:
             self._codal_lock = asyncio.Lock()
@@ -435,7 +452,9 @@ class TseApi:
                 raise UpstreamError(f"Codal {kind} unavailable ({reason}). Check the original document.") from exc
             finally:
                 self._codal_last = time.monotonic()
-            self.http._cache_put(key, result, STATIC, len(result))
+            raw = result if pdf else result.encode("utf8")
+            self.http._cache_put(key, result, STATIC, len(raw))
+            await codal_cache.save([(key, raw)], 30 * codal_cache.DAY if pdf else int(STATIC))
             _log.info("codal trace=%s kind=%s cache=miss size=%d elapsed_ms=%d", tracing_no, kind,
                       len(result), (time.monotonic() - started) * 1000)
             return result
@@ -453,8 +472,11 @@ class TseApi:
             if not files or len(files) < html.count("GridRowSelect(dgAttachmentList,"):
                 raise ValueError("incomplete attachment list")
         elif "var datasource" in html:
-            if not cr.datasource(html):
+            data = cr.datasource(html)
+            if not data:
                 raise ValueError("malformed report")
+            if tracing_no and data.get("tracingNo") and str(data["tracingNo"]) != str(tracing_no):
+                raise ValueError("report tracing number mismatch")
         elif cr.disclosure(html, tracing_no) is None:
             text, _ = cr.visible_text(html)
             if not text or "{{" in text or "خطا در" in text[:40] or "server error" in text[:80].lower():

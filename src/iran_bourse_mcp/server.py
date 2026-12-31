@@ -599,10 +599,16 @@ async def codal_company(symbol: Symbol) -> dict:
 
 @tool()
 async def codal_letter(
-    tracing_no: Annotated[int, Field(ge=1, description="Tracing number (شماره پیگیری) of the letter, from codal_filings or recent_filings")],
+    tracing_no: Annotated[int | list[int], Field(description="Tracking number from codal_filings, or 1-5 numbers for compact sequential reads with retry list")],
     sheet: Annotated[int | None, Field(description="Sheet id from the 'sheets' list of a previous call (e.g. the balance sheet or cash flow of a statement); omit for the first sheet")] = None,
 ) -> dict:
     """Read the CONTENT of any Codal letter (متن و جدول‌های اطلاعیه کدال): financial statements, monthly activity reports, meeting decisions (DPS, capital increases), explanations and notices. Structured reports come back as tables (columns from the report's own headers, numbers parsed, usually million rial: see unit_note), one sheet per call, with the other sheets listed in 'sheets'; a statement sheet also gets 'key_items' (revenue, profits, EPS, assets, equity, cash flows...) and a monthly report a 'monthly_summary' (month and year-to-date sales, by product). Material disclosures include text, fields with original units, unknown flags and amendment references. Follow superseded_by and previous_tracing_no before analysis. Check supporting files with codal_attachment. Plain letters come back as text. For the usual questions prefer financial_statements, monthly_activity or fundamentals, which find and read the right letters for you."""
+    if isinstance(tracing_no, list):
+        if sheet is not None:
+            raise InputError("Choose a single tracking number to select a sheet.")
+        return await svc().codal_batch(tracing_no)
+    if tracing_no <= 0:
+        raise InputError("A positive tracking number is required.")
     return await svc().codal_letter(tracing_no, sheet)
 
 
