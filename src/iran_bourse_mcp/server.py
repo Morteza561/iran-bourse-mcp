@@ -218,7 +218,7 @@ async def historical_universe(
     limit: Annotated[int, Field(ge=1, le=200)] = 100,
     sessions: Annotated[int, Field(ge=1, le=20)] = 1,
 ) -> dict:
-    """عضویت و جریان پول. ISO date. One session includes inactive observations. For 2–20 observed sessions rank only complete reconciled histories by individual net Rial flow with price divergence and power."""
+    """عضویت و جریان پول. ISO date. One session includes inactive observations. For 2–20 observed sessions rank only complete reconciled histories by individual net Rial flow with price divergence, power and stock sector rotation."""
     from collections import Counter
 
     from . import snapshot

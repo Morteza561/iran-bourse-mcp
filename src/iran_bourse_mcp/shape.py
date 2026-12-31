@@ -1414,6 +1414,7 @@ def daily_screen(rows, clients, filings, min_value, sector, *, multifactor=False
     results = sorted(selected, key=lambda r: (-r.get("estimated_score", 0), -r["estimated_net_individual_rial"], r["ins_code"]))
     return {
         "stock_universe": len(stocks),
+        "market_breadth_before_filters": breadth([r.get("close_pct") for r in stocks]),
         "matched": len(results),
         "excluded": dict(skipped),
         "rows": results,
@@ -1423,13 +1424,27 @@ def daily_screen(rows, clients, filings, min_value, sector, *, multifactor=False
     }
 
 
+def breadth(changes):
+    valid = [v for v in changes if v is not None]
+    up = sum(v > 0 for v in valid)
+    down = sum(v < 0 for v in valid)
+    return {"advancing": up, "declining": down, "flat": len(valid)-up-down,
+            "missing": len(changes)-len(valid),
+            "estimated_net_advances_pct": round(100*(up-down)/len(valid), 2) if valid else None}
+
+
 def flow_window(records, dates):
     """Only rank continuous, fully reconciled observations. Dates run newest first."""
     import math
 
     histories = defaultdict(list)
     coverage = {d: {"traded": 0, "verified": 0} for d in dates}
-    for code, symbol, sector, day, *data in records:
+    stock_codes = set()
+    from .market import type_from_instrument_id
+
+    for code, symbol, sector, day, iid, *data in records:
+        if type_from_instrument_id(iid) in ("سهام", "بازار پایه فرابورس"):
+            stock_codes.add(code)
         price, flow = data[:9], data[9:]
         coverage[day]["traded"] += 1
         series = histories[code]
@@ -1437,6 +1452,8 @@ def flow_window(records, dates):
             coverage[day]["verified"] += 1
             series.append((day, symbol, sector, price, flow))
     rows = []
+    sectors = defaultdict(list)
+    half = len(dates)//2
     for code, series in histories.items():
         if [x[0] for x in reversed(series)] != dates:
             continue
@@ -1447,12 +1464,28 @@ def flow_window(records, dates):
         power = totals[8]*totals[6]/(totals[10]*totals[4]) if totals[10] and totals[4] else None
         changes = [x[3][3]/x[3][5] for x in series if (x[3][5] or 0)>0 and (x[3][3] or 0)>0]
         change = round((math.prod(changes)-1)*100, 3) if len(changes)==len(dates) else None
+        if code in stock_codes and sector:
+            sectors[sector].append((change, net, [x[3][7] for x in series]))
         rows.append({"ins_code": code, "symbol": symbol, "lookup_sector": sector, "value_rial": turnover,
                      "net_individual_rial": sum(net), "inflow_days": sum(x>0 for x in net),
                      "estimated_power": _r(power, 3), "estimated_flow_pct": round(sum(net)*100/turnover, 3),
                      "estimated_change_pct": change, "estimated_divergence": None if change is None else change*sum(net)<0})
     rows.sort(key=lambda r: (-r["net_individual_rial"], r["ins_code"]))
-    return {"dates": dates, "coverage": coverage, "excluded_incomplete": len(histories)-len(rows),
+    rotation = []
+    for sector, group in sectors.items():
+        def intensity(window, members=group):
+            return 100 * sum(sum(x[1][window]) for x in members) / sum(sum(x[2][window]) for x in members)
+
+        early, late = intensity(slice(half)), intensity(slice(-half, None))
+        rotation.append({"lookup_sector": sector, "stocks": len(group),
+                         "estimated_early_net_flow_pct": round(early, 3),
+                         "estimated_late_net_flow_pct": round(late, 3),
+                         "estimated_shift_pp": round(late-early, 3),
+                         "breadth": breadth([x[0] for x in group])})
+    rotation.sort(key=lambda x: (-x["estimated_shift_pp"], x["lookup_sector"]))
+    return {"stock_sector_rotation": rotation, "sessions_per_half": half,
+            "rotation_basis": "Stock ID prefixes only, current sectors, complete histories. Individual net / turnover. Equal first and last windows omit odd middle day.",
+            "dates": dates, "coverage": coverage, "excluded_incomplete": len(histories)-len(rows),
             "matched": len(rows), "rows": rows, "status": "ok" if rows else "no_complete_histories",
             "note": "All asset classes. Observed trading dates only. Labels and sectors are current lookups. Power compares total individual value per summed daily participant count. Change compounds close/yesterday. Divergence means opposing price and flow signs."}
 

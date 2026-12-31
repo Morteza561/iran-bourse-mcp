@@ -209,7 +209,7 @@ def flow_window(day, count):
             return {"status": "insufficient_sessions", "dates": dates, "rows": []}
         fields = ",".join(["p."+k for k in PRICE] + ["c."+k for k in FLOW])
         rows = db.execute(f"""
-            SELECT p.ins_code,i.symbol,i.sector_code,p.date,{fields}
+            SELECT p.ins_code,i.symbol,i.sector_code,p.date,coalesce(nullif(i.instrument_id,''),i.isin),{fields}
             FROM daily_prices p LEFT JOIN client_types c USING(ins_code,date)
             LEFT JOIN instruments i USING(ins_code)
             WHERE p.date BETWEEN ? AND ? AND p.value>0 AND p.volume>0
