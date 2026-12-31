@@ -1481,3 +1481,31 @@ def compare_statements(base, peer, symbol):
     values = {k: peer["ratios"][k] for k in keys if k in base["ratios"] and k in peer["ratios"]}
     return {**result, "status": "matched" if values else "no_common_metrics", "peer_pct": values,
             "estimated_issuer_minus_peer_pp": {k: round(base["ratios"][k]-v, 2) for k, v in values.items()}}
+
+
+def portfolio_risk(weights, returns):
+    from statistics import correlation, stdev
+
+    positions = dict(weights)
+    peak = 1.0
+    drawdown = 0.0
+    daily = []
+    for changes in zip(*(returns[k] for k in weights), strict=True):
+        before = sum(positions.values())
+        for key, change in zip(weights, changes, strict=True):
+            positions[key] *= 1 + change
+        value = sum(positions.values())
+        peak = max(peak, value)
+        drawdown = min(drawdown, value / peak - 1)
+        daily.append(value / before - 1)
+    pairs = []
+    for i, a in enumerate(weights):
+        for b in list(weights)[:i]:
+            x, y = returns[a], returns[b]
+            corr = correlation(x, y) if min(x) != max(x) and min(y) != max(y) else None
+            pairs.append({"symbols": [a, b], "estimated_correlation": _r(corr, 4)})
+    return {"estimated_return_pct": _r((sum(positions.values())-1)*100, 4),
+            "estimated_daily_volatility_pct": _r(stdev(daily)*100, 4),
+            "estimated_max_drawdown_pct": _r(drawdown*100, 4),
+            "estimated_contributions_pp": {k: _r((positions[k]-weights[k])*100, 4) for k in weights},
+            "pairs": pairs, "note": "Buy and hold from initial weights. Compounded closing / yesterday reference prices. No fees or slippage. Daily sample volatility. No annualization."}

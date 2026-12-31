@@ -127,6 +127,26 @@ Symbol = Annotated[str, Field(description="Persian symbol such as 'فولاد', 
 
 
 @tool()
+async def portfolio_risk(
+    weights: dict[str, float],
+    end_date: str,
+    sessions: Annotated[int, Field(ge=2, le=250)] = 20,
+) -> dict:
+    """ریسک سبد. Initial fractions for 1–12 symbols or insCodes summing to one. ISO end_date. Archive only. Estimates buy-and-hold return, contributions, drawdown, daily volatility and correlations across complete observed sessions."""
+    from . import snapshot
+
+    if not 1 <= len(weights) <= 12 or not all(0 < w <= 1 for w in weights.values()) or abs(sum(weights.values())-1)>1e-9:
+        raise InputError("Use 1–12 positive fractions totaling one.")
+    try:
+        day = dt.date.fromisoformat(end_date).isoformat()
+    except ValueError as exc:
+        raise InputError("Use YYYY-MM-DD.") from exc
+    if not os.getenv("IRAN_BOURSE_SNAPSHOT"):
+        return {"status": "disabled"}
+    return await asyncio.to_thread(snapshot.portfolio, weights, day, sessions)
+
+
+@tool()
 async def daily_research(
     min_value_rial: Annotated[int, Field(ge=0)] = 0,
     sector_code: str = "",

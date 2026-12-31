@@ -206,3 +206,8 @@ def _search(run):
 def _daily(run):
     assert run.out["stock_universe"] >= run.out["matched"] >= len(run.out["rows"])
     assert all(r["value_rial"] > 0 for r in run.out["rows"])
+
+
+@scenario("portfolio_risk", "portfolio_risk", weights={"46348559193224090": 1.0}, end_date="2026-11-25")
+def _portfolio(run):
+    assert run.out["status"] in {"disabled", "ok", "incomplete", "insufficient_sessions"}

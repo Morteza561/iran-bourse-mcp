@@ -61,6 +61,24 @@ def seed(path: Path) -> None:
         log.warning("market snapshot import failed: %s. Live services unaffected.", type(exc).__name__)
 
 
+def _resolve(db, symbol):
+    key = match_key(symbol)
+    if not key:
+        raise UpstreamError("Provide a symbol or insCode")
+    query = "SELECT ins_code, symbol, name, flow FROM instruments"
+    if key.isdecimal():
+        rows = db.execute(query + " WHERE ins_code=?", (key,)).fetchall()
+    else:
+        aliases = set()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='symbol_observations'").fetchone():
+            aliases = {c for c, s in db.execute("SELECT ins_code,symbol FROM symbol_observations")
+                       if match_key(s) == key}
+        rows = [r for r in db.execute(query) if r[0] in aliases or match_key(r[1]) == key]
+    if len(rows) != 1:
+        raise UpstreamError("Missing or ambiguous snapshot symbol. Use an exact insCode.")
+    return Instrument(*rows[0])
+
+
 @contextmanager
 def _reader(symbol: str):
     path = os.environ.get("IRAN_BOURSE_SNAPSHOT")
@@ -72,21 +90,7 @@ def _reader(symbol: str):
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            key = match_key(symbol)
-            if not key:
-                raise UpstreamError("Provide a symbol or insCode")
-            query = "SELECT ins_code, symbol, name, flow FROM instruments"
-            if key.isdecimal():
-                rows = db.execute(query + " WHERE ins_code=?", (key,)).fetchall()
-            else:
-                aliases = set()
-                if db.execute("SELECT 1 FROM sqlite_master WHERE name='symbol_observations'").fetchone():
-                    aliases = {c for c, s in db.execute("SELECT ins_code,symbol FROM symbol_observations")
-                               if match_key(s) == key}
-                rows = [r for r in db.execute(query) if r[0] in aliases or match_key(r[1]) == key]
-            if len(rows) != 1:
-                raise UpstreamError("Missing or ambiguous snapshot symbol. Use an exact insCode.")
-            yield db, Instrument(*rows[0])
+            yield db, _resolve(db, symbol)
     except (sqlite3.Error, OSError) as exc:
         raise UpstreamError("Market snapshot unavailable or incompatible. Omit archive for live data.") from exc
 
@@ -211,3 +215,28 @@ def flow_window(day, count):
             WHERE p.date BETWEEN ? AND ? AND p.value>0 AND p.volume>0
             ORDER BY p.date""", (dates[-1], day))
         return shape.flow_window(rows, dates)
+
+
+def portfolio(weights, end, sessions):
+    from . import shape
+
+    with _reader(next(iter(weights))) as (db, _):
+        dates = observed_days(db, end, sessions)
+        if len(dates) < sessions or dates[0] != end:
+            return {"status": "insufficient_sessions", "dates": dates}
+        returns, missing, codes = {}, {}, set()
+        for symbol in weights:
+            code = _resolve(db, symbol).ins_code
+            if code in codes:
+                raise UpstreamError("Duplicate portfolio instrument.")
+            codes.add(code)
+            series = {d: close / base - 1 for d, close, base in db.execute(
+                """SELECT date,close,yesterday FROM daily_prices WHERE ins_code=? AND date BETWEEN ? AND ?
+                   AND value>0 AND volume>0 AND close>0 AND yesterday>0""", (code, dates[-1], end))}
+            if len(series) != sessions:
+                missing[symbol] = sorted(set(dates)-series.keys())
+            else:
+                returns[symbol] = [series[d] for d in reversed(dates)]
+    if missing:
+        return {"status": "incomplete", "missing_dates": missing}
+    return {"status": "ok", "dates": dates[::-1], **shape.portfolio_risk(weights, returns)}

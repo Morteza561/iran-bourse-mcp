@@ -75,3 +75,12 @@ def test_statement_comparability():
     assert shape.compare_statements(base, other, "X")["estimated_issuer_minus_peer_pp"]["net_margin_pct"] == -3
     other["report"] = dict(report, period_months=3)
     assert shape.compare_statements(base, other, "X")["status"] == "period_mismatch"
+
+
+def test_buy_hold_drawdown_includes_initial_loss():
+    from iran_bourse_mcp import shape
+
+    result = shape.portfolio_risk({"a": 0.5, "b": 0.5}, {"a": [-0.2, 0.25], "b": [0, 0]})
+    assert result["estimated_max_drawdown_pct"] == -10
+    assert result["estimated_return_pct"] == 0
+    assert result["pairs"][0]["estimated_correlation"] is None
