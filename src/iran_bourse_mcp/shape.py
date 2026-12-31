@@ -1099,6 +1099,8 @@ def _html_workbook(data: bytes) -> dict:
         re.sub(r"<(script|style|app-debug-info)\b[^>]*>.*?</\1>", "", text, flags=re.I | re.S)
     )
     reader.close()
+    if not cells and "<table" not in text.lower() and "<h3>" in text.lower():
+        raise ValueError("empty_excel_export")
     if reader.inside or reader.parts is not None or not cells:
         raise ValueError("incomplete Excel HTML")
     return {
@@ -1182,7 +1184,9 @@ def compare_parts(old, new):
         if not a or not b:
             changes.append({"part": part, "status": "missing_or_unread"})
             continue
-        if part.startswith("pdf:"):
+        if part.startswith("pdf:") and ("cells" in a) != ("cells" in b):
+            changes.append({"part": part, "status": "attachment_format_changed"})
+        elif part.startswith("pdf:") and "cells" not in a:
             if a.get("image_sha256") != b.get("image_sha256"):
                 changes.append(
                     {"part": part, "status": "rendered_page_changed", "verify_image": True}
@@ -1190,7 +1194,7 @@ def compare_parts(old, new):
         elif part == "files":
             if a["files"] != b["files"]:
                 changes.append({"part": part, "status": "manifest_changed"})
-        elif part == "excel":
+        elif part == "excel" or ("cells" in a and "cells" in b):
             left, right = a["cells"], b["cells"]
             cells = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
             if cells:

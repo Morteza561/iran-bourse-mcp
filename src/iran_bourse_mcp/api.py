@@ -405,16 +405,24 @@ class TseApi:
             data = bytearray()
             async for chunk in response.aiter_raw():
                 data.extend(chunk)
-                if len(data) > 10 * 1024 * 1024:
-                    raise UpstreamError("Attachment exceeds 10 MiB. Use the direct link.")
+                if len(data) > codal_cache.MAX_ENTRY:
+                    raise UpstreamError("Attachment exceeds 16 MiB. Use the direct link.", reason="file_size_limit")
             if codal_limit.bytes_look_like_captcha(bytes(data)):
                 self._codal_blocked_until = time.monotonic() + CODAL_CAPTCHA_COOLDOWN
                 raise UpstreamError("Codal file CAPTCHA",status=429,reason="captcha")
             if excel and (data.startswith(b"PK\x03\x04") or b"urn:schemas-microsoft-com:office:excel" in data[:1024]):
                 return bytes(data)
+            if url.startswith("https://codal.ir/Reports/DownloadFile.aspx?id=") and data.startswith(
+                (b"PK\x03\x04", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")
+            ):
+                return bytes(data)
             if not excel and data.startswith(b"%PDF-"):
                 marker = data.rfind(b"%%EOF")
                 tail = data[marker+5:].strip()
+                if marker >= 0 and tail == b"%Avision":
+                    match = re.search(rb"startxref\s+(\d{1,10})\s*$", data[:marker])
+                    if match and data.startswith(b"xref", int(match[1])):
+                        return bytes(data[:marker+5])
                 if marker>=0 and tail.startswith(b"<!DOCTYPE html>") and b"<title>Thread was being aborted.</title>" in tail[:256]:
                     match = re.search(rb"startxref\s+(\d{1,10})\s*$", data[:marker])
                     if match and data.startswith(b"xref", int(match[1])):
@@ -482,7 +490,7 @@ class TseApi:
                             result = await self._read_pdf(full, excel=excel)
                         else:
                             raise
-                    if excel:
+                    if excel or not result.startswith(b"%PDF-"):
                         # Parsed cells are indexed only after validation. Never cache an unverified ZIP.
                         return result
                 else:

@@ -164,9 +164,10 @@ async def extract(b, row, part):
         data = await b.api.report_file(row, True)
         try:
             doc = await asyncio.to_thread(shape.workbook_cells, data)
-        except Exception:
-            b.http.codal.outcome("excel.codal.ir", "invalid_workbook")
-            raise
+        except Exception as exc:
+            reason = "empty_excel_export" if str(exc) == "empty_excel_export" else "invalid_workbook"
+            b.http.codal.outcome("excel.codal.ir", reason)
+            raise UpstreamError("No verified Excel cells", reason=reason) from exc
         b.http.codal.outcome("excel.codal.ir", "valid")
         doc["url"] = row["ExcelUrl"]
     elif part.startswith("pdf:"):
@@ -176,7 +177,7 @@ async def extract(b, row, part):
         if idx == "0":
             data = await b.api.report_file(row, False)
             async with b._render_lock:
-                pages, image, text = await asyncio.to_thread(_pdf_page, data, int(page))
+                pages, image, text = await asyncio.to_thread(_pdf_page, data, int(page), True, 250000)
             doc = {
                 "page": int(page),
                 "pages": pages,
@@ -184,8 +185,9 @@ async def extract(b, row, part):
                 **text,
             }
         else:
-            doc, image = await b.codal_attachment(trace, int(idx), int(page))
-        doc["image_sha256"] = hashlib.sha256(image).hexdigest()
+            doc, image = await b.codal_attachment(trace, int(idx), int(page), for_index=True)
+        if image is not None:
+            doc["image_sha256"] = hashlib.sha256(image).hexdigest()
         if doc["pages"] > int(page):
             children = [(f"pdf:{idx}:{int(page) + 1}", 3)]
     else:
@@ -236,7 +238,7 @@ async def process(db, b, job):
             if doc.get("truncated") or any(t.get("rows_cut") for t in doc.get("tables", []))
             else None
         )
-        if part.startswith("pdf:") and not doc.get("text"):
+        if part.startswith("pdf:") and not (doc.get("text") or doc.get("cells")):
             warning = "unreadable"
         with db:
             for name, priority in children:
@@ -252,6 +254,9 @@ async def process(db, b, job):
         )
         reason = getattr(exc, "reason", None) or status or type(exc.__cause__ or exc).__name__
         with db:
+            if reason == "empty_excel_export":
+                db.execute("UPDATE evidence SET priority=0 WHERE trace=? AND (part='report' OR part LIKE 'sheet:%')",
+                           (trace,))
             db.execute(
                 """UPDATE evidence SET attempts=attempts+?,retry=?,error=?,updated=?
             WHERE trace=? AND part=?""",
@@ -297,7 +302,9 @@ def next_document(db, now, turn):
         AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>:now)
         ORDER BY CASE WHEN :kind IS NULL THEN evidence.rowid
                       WHEN {PART_KIND}=:kind THEN 0 ELSE 1 END,
-                 CASE WHEN error='truncated' THEN -1 ELSE priority END,
+                 CASE WHEN error='truncated' THEN -1
+                      WHEN part LIKE 'pdf:%' AND part NOT LIKE 'pdf:%:1' THEN 0
+                      ELSE priority END,
                  published DESC, evidence.rowid LIMIT 1""",
         {"now": now, "kind": kind},
     ).fetchone()
@@ -315,6 +322,11 @@ async def tick(db, b, step, document_turn=0):
                 db.execute("""UPDATE evidence SET attempts=0,priority=1
                     WHERE payload IS NULL AND (part='excel' OR part='pdf:0:1')
                     AND error='UpstreamError'""")
+            if db.execute("INSERT OR IGNORE INTO index_repairs VALUES('attachment_formats_v2')").rowcount:
+                db.execute("""UPDATE evidence SET attempts=0, priority=1, error='truncated'
+                    WHERE part LIKE 'pdf:%' AND error IN ('invalid_pdf','index_limit','UpstreamError')""")
+                db.execute("""UPDATE evidence SET attempts=0,priority=1
+                    WHERE part='excel' AND payload IS NULL AND error IN ('ReadError','ValueError','invalid_workbook')""")
             # Revisit old auditor covers whose links to financial sheets were omitted.
             db.execute("""UPDATE evidence SET error='truncated' WHERE part='report'
                 AND error IS NULL AND payload IS NOT NULL AND json_type(payload,'$.text')='text'

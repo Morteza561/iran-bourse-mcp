@@ -135,3 +135,22 @@ def test_html_export():
     ]:
         with pytest.raises(ValueError):
             shape.workbook_cells(bad)
+
+
+async def test_scanner_trailer_requires_xref_and_exact_suffix():
+    head = b"%PDF-1.3\rxref\rstartxref\r9\r%%EOF"
+    bodies = iter([head+b"\r%Avision", head+b"\r%Avision junk", head.replace(b"9",b"8")+b"\r%Avision"])
+    h = Http(transport=httpx.MockTransport(lambda req: httpx.Response(200, stream=httpx.ByteStream(next(bodies)))))
+    api = TseApi(h)
+    url = "https://codal.ir/Reports/DownloadFile.aspx?id="
+    assert await api.codal_pdf(url+"1", 1) == head
+    for i in [2,3]:
+        with pytest.raises(UpstreamError):
+            await api.codal_pdf(url+str(i), i)
+    await h.aclose()
+
+
+def test_empty_export_is_not_an_indexed_workbook():
+    data = b'<html xmlns:x="urn:schemas-microsoft-com:office:excel"><h3>Sheet</h3></html>'
+    with pytest.raises(ValueError, match="empty_excel_export"):
+        shape.workbook_cells(data)
