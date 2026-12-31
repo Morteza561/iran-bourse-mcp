@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime as dt
 import functools
 import inspect
 import json
+import os
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from mcp.types import ImageContent, TextContent
@@ -19,7 +22,7 @@ except ImportError:  # MCP Python SDK 1.x
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
 
-from . import __version__, flow_archive, metrics
+from . import __version__, evidence, flow_archive, metrics
 from .client import UpstreamError
 from .dates import DateError
 from .glossary import lookup
@@ -55,10 +58,22 @@ How to work:
 - This is information, not investment advice.
 """
 
+_collector = None
+
+
+@asynccontextmanager
+async def lifespan(server):
+    global _collector
+    if os.getenv("IRAN_BOURSE_COLLECT") == "1" and os.getenv("IRAN_BOURSE_CODAL_DB"):
+        if _collector is None or _collector.done():
+            _collector = asyncio.create_task(evidence.collect(svc()))
+    yield {}
+
+
 if "version" in inspect.signature(FastMCP.__init__).parameters:  # SDK 2.x: shown to clients as serverInfo.version
-    mcp = FastMCP("iran-bourse", instructions=INSTRUCTIONS, version=__version__)
+    mcp = FastMCP("iran-bourse", instructions=INSTRUCTIONS, version=__version__, lifespan=lifespan)
 else:  # SDK 1.x leaves it empty unless the low-level server is told
-    mcp = FastMCP("iran-bourse", instructions=INSTRUCTIONS)
+    mcp = FastMCP("iran-bourse", instructions=INSTRUCTIONS, lifespan=lifespan)
     try:
         mcp._mcp_server.version = __version__
     except AttributeError:  # pragma: no cover
@@ -108,6 +123,90 @@ def tool(**kwargs: Any):
 
 
 Symbol = Annotated[str, Field(description="Persian symbol such as 'فولاد', or an insCode")]
+
+
+@tool()
+async def daily_research(
+    min_value_rial: Annotated[int, Field(ge=0)] = 0,
+    sector_code: str = "",
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=100)] = 25,
+) -> dict:
+    """Market-wide research ranked by estimated net individual inflow. Includes sector P/E, EPS, liquidity and recent indexed Codal evidence over 45 days."""
+    from . import shape
+
+    rows, source = await svc()._market_rows()
+    if source != "tsetmc":
+        raise UpstreamError("Full TSETMC market watch required.")
+    clients = await svc().api.client_type_all()
+    signals = await asyncio.to_thread(evidence.filing_signals)
+    result = shape.daily_screen(rows, clients, signals, min_value_rial, sector_code)
+    result["rows"] = result["rows"][offset : offset + limit]
+    result["next_offset"] = offset + limit if offset + limit < result["matched"] else None
+    return result
+
+
+@tool()
+async def research_health() -> dict:
+    """Codal discovery, extraction failures, history freshness and interactive request metrics. Check before screening."""
+    return {
+        **await asyncio.to_thread(evidence.health),
+        "collector_running": bool(_collector and not _collector.done()),
+        "interactive": metrics.summary(),
+    }
+
+
+@tool()
+async def codal_evidence(
+    tracing_no: int,
+    part: Annotated[str, Field(max_length=80)] = "report",
+    offset: Annotated[int, Field(ge=0)] = 0,
+    previous: int | None = None,
+) -> dict:
+    """Indexed report, linked revisions and evidence differences. Part is report, sheet:ID, excel, files or pdf:INDEX:PAGE (0=report). Optional previous supplies a comparison. Check incomplete, then verify OCR on original images."""
+    return await asyncio.to_thread(evidence.inspect_filing, tracing_no, part, offset, previous)
+
+
+@tool()
+async def codal_archive_search(
+    query: Annotated[str, Field(min_length=2, max_length=100)],
+    symbol: str = "",
+    day: str = "",
+    offset: Annotated[int, Field(ge=0)] = 0,
+) -> dict:
+    """Search indexed Persian text, including PDF and worksheet cells. Optional exact symbol and Jalali day YYYY/MM/DD."""
+    return await asyncio.to_thread(evidence.search, query, symbol, day, offset)
+
+
+@tool()
+async def historical_universe(
+    date: str,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=200)] = 100,
+) -> dict:
+    """Observed market membership, activity and reconciled flows in rial for an ISO date. Includes inactive watch rows."""
+    from collections import Counter
+
+    from . import snapshot
+
+    try:
+        day = dt.date.fromisoformat(date).isoformat()
+    except ValueError as exc:
+        raise InputError("Use YYYY-MM-DD.") from exc
+    if not os.getenv("IRAN_BOURSE_SNAPSHOT"):
+        return {"date": day, "status": "disabled", "rows": []}
+    rows = await asyncio.to_thread(snapshot.universe, day)
+    return {
+        "date": day,
+        "observed": len(rows),
+        "flow_counts": dict(Counter(r["flow_status"] for r in rows)),
+        "watch_observations": sum(bool(r["observed_utc"]) for r in rows),
+        "rows": rows[offset : offset + limit],
+        "next_offset": offset + limit if offset + limit < len(rows) else None,
+        "note": "Union of dated prices, investor rows and watch observations. Watch is undated upstream. Without observed_utc, symbol is a lookup label only. Missing membership or delisting cannot be inferred.",
+    }
+
+
 Date = Annotated[str | None, Field(description="Gregorian 2026-11-03 / 20261103 or Jalali 1405/08/12. Omit for the latest trading day.")]
 DateBound = Annotated[str | None, Field(description="Range bound: Gregorian 2026-11-03 / 20261103 or Jalali 1405/08/12. Omit for no bound.")]
 Market = Annotated[str | None, Field(description="'bourse' or 'fara' (Fara Bourse). Omit for both where applicable.")]

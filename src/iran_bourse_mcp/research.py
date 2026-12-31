@@ -234,6 +234,71 @@ def evaluate(rows, prices, buy_bps=0.0, sell_bps=0.0):
     }
 
 
+def walk_forward(rows, prices, buy_bps=0.0, sell_bps=0.0, minimum_turnover=0):
+    """Compare dated cohorts independently. Do not compound partially observed portfolios."""
+    import datetime as dt
+    import math
+    from collections import Counter, defaultdict
+    from statistics import fmean
+
+    if not math.isfinite(minimum_turnover) or minimum_turnover < 0:
+        raise ValueError("Invalid turnover")
+    cohorts, observations = defaultdict(list), defaultdict(list)
+    for row in rows:
+        cohorts[row["date"]].append(row)
+    for raw in prices:
+        v = dict(raw)
+        date = v["signal_date"]
+        if date not in cohorts:
+            raise ValueError("Missing signal snapshot")
+        if v.get("published_date") and dt.date.fromisoformat(
+            v["published_date"]
+        ) > dt.date.fromisoformat(date):
+            raise ValueError("Publication after signal")
+        for side in ("entry", "exit"):
+            key = side + "_tradable"
+            for flag in ("halted", "limit_blocked"):
+                value = v.get(f"{side}_{flag}", "unknown")
+                if value not in ("0", "1", "unknown"):
+                    raise ValueError("Invalid execution flag")
+                if value == "1":
+                    v[key] = "0"
+                elif value == "unknown" and v.get(key) != "0":
+                    v[key] = "unknown"
+            if v.get(side + "_value_rial") in (None, ""):
+                if v.get(key) != "0":
+                    v[key] = "unknown"
+                continue
+            value = float(v[side + "_value_rial"])
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("Invalid turnover")
+            if not value or value < minimum_turnover:
+                v[key] = "0"
+        observations[date].append(v)
+    periods = []
+    for date, group in sorted(cohorts.items()):
+        if len({r["id"] for r in group}) != len(group):
+            raise ValueError("Duplicate signal")
+        if date not in observations:
+            raise ValueError("Missing forward interval")
+        report = evaluate(group, observations[date], buy_bps, sell_bps)
+        a, b = (report[k]["estimated_observed_mean_pct"] for k in ("review", "liquid_baseline"))
+        periods.append(
+            {
+                "signal_date": date,
+                **report,
+                "execution": dict(Counter(x["forward_status"] for x in group)),
+                "estimated_excess_pp": a - b if None not in (a, b) else None,
+            }
+        )
+    paired = [p["estimated_excess_pp"] for p in periods if p["estimated_excess_pp"] is not None]
+    return {
+        "periods": periods,
+        "paired_periods": len(paired),
+        "estimated_mean_excess_pp": fmean(paired) if paired else None,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
@@ -242,12 +307,19 @@ def main():
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--buy-bps", type=float, default=0)
     parser.add_argument("--sell-bps", type=float, default=0)
+    parser.add_argument("--walk-forward", action="store_true")
+    parser.add_argument("--additional-snapshot", type=Path, action="append", default=[])
+    parser.add_argument("--minimum-turnover", type=int, default=0)
     parser.add_argument(
         "--forward",
         type=Path,
         help="CSV with id,entry_date,exit_date,adjusted_open,adjusted_close for a common holding period",
     )
     args = parser.parse_args()
+    if args.walk_forward and not args.forward:
+        parser.error("--walk-forward requires --forward")
+    if (args.additional_snapshot or args.minimum_turnover) and not args.walk_forward:
+        parser.error("Dated snapshots and turnover require --walk-forward")
     archive = {}
     if args.archive:
         for line in args.archive.read_text(encoding="utf-8-sig").splitlines():
@@ -261,10 +333,19 @@ def main():
     if weights is not None and weights.keys() != snapshot["score_output"]["weights"].keys():
         raise ValueError("Unexpected weights")
     rows = list(replay(snapshot, archive, weights))
+    for path in args.additional_snapshot:
+        rows.extend(replay(json.loads(path.read_text(encoding="utf-8-sig")), archive, weights))
     if args.forward:
         with args.forward.open(encoding="utf-8-sig") as src:
             prices = list(csv.DictReader(src))
-        print(json.dumps(evaluate(rows, prices, args.buy_bps, args.sell_bps)))
+        if args.walk_forward:
+            print(
+                json.dumps(
+                    walk_forward(rows, prices, args.buy_bps, args.sell_bps, args.minimum_turnover)
+                )
+            )
+        else:
+            print(json.dumps(evaluate(rows, prices, args.buy_bps, args.sell_bps)))
     elif args.buy_bps or args.sell_bps:
         parser.error("Costs require --forward")
     with args.output.open("x", encoding="utf-8-sig", newline="") as out:

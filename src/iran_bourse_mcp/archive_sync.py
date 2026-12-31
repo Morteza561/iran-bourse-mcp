@@ -100,6 +100,10 @@ def schedule(db, target, watch, active):
         db.execute("""CREATE TABLE IF NOT EXISTS symbol_observations(
             ins_code TEXT, symbol TEXT, observed_utc TEXT DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY(ins_code,symbol))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS market_observations(
+            day TEXT, ins_code TEXT, symbol TEXT, mode TEXT, sector TEXT, board TEXT,
+            observed_utc TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(day,ins_code))""")
+        observed = tehran_now().date().isoformat()
         for row in watch:
             code = str(row["insCode"])
             if not code.isascii() or not code.isdigit():
@@ -107,7 +111,11 @@ def schedule(db, target, watch, active):
             if row.get("ztt"):
                 codes.add(code)
                 turnover[code] = row.get("qtc") or 0
-            if code not in known and code in codes and row.get("lva") and row.get("lvc"):
+            if row.get("lva"):
+                db.execute("""INSERT OR REPLACE INTO market_observations(day,ins_code,symbol,mode,sector,board)
+                    VALUES(?,?,?,?,?,?)""", (observed, code, row["lva"], row.get("yMarNSC"),
+                                              str(row.get("csv") or "").strip(), row.get("cGrValCot")))
+            if code not in known and row.get("lva") and row.get("lvc"):
                 db.execute(
                     "INSERT OR IGNORE INTO instruments(ins_code,symbol,name,flow) VALUES(?,?,?,?)",
                     (code, row["lva"], row["lvc"], row.get("flow")),
@@ -195,7 +203,7 @@ async def batch(db, api, target):
                 """UPDATE sync_queue SET since=?,attempts=CASE WHEN ? THEN attempts+1 ELSE 3 END,
                           retry=? WHERE ins_code=?""",
                 (
-                    min(gaps) if gaps else end,
+                    max(since, min(gaps)) if gaps else end,
                     bool(gaps),
                     int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
                     + 1800

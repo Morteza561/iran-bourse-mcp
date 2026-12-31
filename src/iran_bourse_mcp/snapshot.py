@@ -131,3 +131,57 @@ def flow_rows(symbol: str, dates: list[str]):
                 "SELECT DISTINCT date FROM archive_revisions WHERE ins_code=? AND date BETWEEN ? AND ? ORDER BY date DESC",
                 (inst.ins_code, dates[-1], dates[0])) if r[0] in dates]
         return inst, records, check
+
+def universe(day):
+    """Union of records observed for this date. Never infer delisting from an absence."""
+    from . import shape
+    from .archive_sync import FLOW, PRICE
+
+    path = os.getenv("IRAN_BOURSE_SNAPSHOT")
+    if not path or not Path(path).is_file():
+        raise UpstreamError("No market archive configured.")
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        db.row_factory = sqlite3.Row
+        prices = {
+            r["ins_code"]: r for r in db.execute("SELECT * FROM daily_prices WHERE date=?", (day,))
+        }
+        clients = {
+            r["ins_code"]: r for r in db.execute("SELECT * FROM client_types WHERE date=?", (day,))
+        }
+        labels = dict(db.execute("SELECT ins_code,symbol FROM instruments"))
+        watch = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='market_observations'").fetchone():
+            watch = {
+                r["ins_code"]: dict(r)
+                for r in db.execute("SELECT * FROM market_observations WHERE day=?", (day,))
+            }
+    rows = []
+    for code in sorted(prices.keys() | clients.keys() | watch.keys()):
+        p, c = prices.get(code), clients.get(code)
+        good = bool(
+            p and c and all(c[k] is not None and c[k] >= 0 for k in FLOW)
+        ) and shape.consistent_flow(
+            [p[k] for k in PRICE] if p else None, [c[k] for k in FLOW] if c else None
+        )
+        obs = watch.get(code, {})
+        rows.append(
+            {
+                "ins_code": code,
+                "symbol": obs.get("symbol") or labels.get(code),
+                "observed_utc": obs.get("observed_utc"),
+                "mode": obs.get("mode"),
+                "sector": obs.get("sector"),
+                "trades": p["trade_count"] if p else None,
+                "value": p["value"] if p else None,
+                "flow_status": "verified"
+                if good
+                else "missing"
+                if not c
+                else "unpaired"
+                if not p
+                else "rejected",
+                "net_individual_rial": c["buy_i_value"] - c["sell_i_value"] if good else None,
+            }
+        )
+    return rows

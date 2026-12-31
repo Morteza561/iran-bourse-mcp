@@ -1,0 +1,530 @@
+"""Resumable public filing index. One collector shares the interactive Codal rate limiter."""
+
+import asyncio
+import datetime as dt
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import unicodedata
+from contextlib import closing
+
+from . import shape
+from .dates import TEHRAN_UTC_OFFSET, from_date, jdate, tehran_now
+from .text import ascii_digits, match_key
+
+log = logging.getLogger(__name__)
+
+
+def normalized(text):
+    return match_key(unicodedata.normalize("NFKC", text)).translate(
+        str.maketrans("", "", "\u202a\u202b\u202c\u202d\u202e٬,")
+    )
+
+
+def connect():
+    db = sqlite3.connect(os.environ["IRAN_BOURSE_CODAL_DB"], timeout=2)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS scans(day TEXT PRIMARY KEY, page INTEGER DEFAULT 1,
+      expected INTEGER, retry INTEGER DEFAULT 0, error TEXT, checked INTEGER);
+    CREATE TABLE IF NOT EXISTS filings(trace INTEGER PRIMARY KEY, day TEXT, symbol TEXT,
+      published TEXT,title TEXT,raw TEXT);
+    CREATE INDEX IF NOT EXISTS by_day ON filings(day,symbol);
+    CREATE TABLE IF NOT EXISTS evidence(trace INTEGER, part TEXT, priority INTEGER,
+      attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0, error TEXT,
+      payload TEXT, normalized TEXT, updated INTEGER, PRIMARY KEY(trace,part));
+    CREATE INDEX IF NOT EXISTS pending ON evidence(priority,retry) WHERE payload IS NULL;
+    CREATE TABLE IF NOT EXISTS collection_state(id INTEGER PRIMARY KEY, resume_documents INTEGER);
+    """)
+    return db
+
+
+def enqueue(db, trace, part, priority):
+    db.execute(
+        "INSERT OR IGNORE INTO evidence(trace,part,priority) VALUES(?,?,?)", (trace, part, priority)
+    )
+
+
+def ingest(db, day, page, data, now):
+    rows, total, pages = data["Letters"], data["Total"], data["Page"]
+    if (
+        data.get("IsAttacker")
+        or not isinstance(rows, list)
+        or not isinstance(total, int)
+        or not isinstance(pages, int)
+        or total < 0
+        or (total and (not rows or pages < page))
+        or len(rows) > total
+    ):
+        raise ValueError("invalid listing schema")
+    with db:
+        for row in rows:
+            trace = row["TracingNo"]
+            published = ascii_digits(row["PublishDateTime"])
+            if (
+                not isinstance(trace, int)
+                or trace <= 0
+                or not published.startswith(day + " ")
+                or not row["Title"]
+            ):
+                raise ValueError("invalid filing identity or date")
+            register(db, row, published)
+        seen = db.execute("SELECT count(*) FROM filings WHERE day=?", (day,)).fetchone()[0]
+        last = page >= pages
+        error = "count_mismatch" if last and seen != total else None
+        today = tehran_now().date()
+        delay = 1800 if error or day == jdate(from_date(today)) else 86400
+        if not error and day < jdate(from_date(today - dt.timedelta(days=1))):
+            delay = 2147483647
+        db.execute(
+            """INSERT OR REPLACE INTO scans VALUES(?,?,?,?,?,?)""",
+            (day, 1 if last else page + 1, total, now + delay if last else 0, error, now),
+        )
+
+
+def register(db, row, published):
+    trace = row["TracingNo"]
+    db.execute(
+        "INSERT OR IGNORE INTO filings VALUES(?,?,?,?,?,?)",
+        (
+            trace,
+            published[:10],
+            match_key(row.get("Symbol")),
+            published,
+            row["Title"],
+            json.dumps(row, ensure_ascii=False),
+        ),
+    )
+    for key, part, priority in (
+        ("HasHtml", "report", 0),
+        ("HasAttachment", "files", 1),
+        ("HasExcel", "excel", 4),
+        ("HasPdf", "pdf:0:1", 5),
+    ):
+        if row.get(key):
+            enqueue(db, trace, part, priority)
+
+
+async def discover(db, b, day, page):
+    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    try:
+        data = await b.api.codal_search(FromDate=day, ToDate=day, PageNumber=page)
+        ingest(db, day, page, data, now)
+        await b._remember_letters(data["Letters"])
+    except Exception as exc:
+        with db:
+            db.execute(
+                "UPDATE scans SET retry=?,error=? WHERE day=?", (now + 900, type(exc).__name__, day)
+            )
+        raise
+
+
+async def extract(b, row, part):
+    trace = row["TracingNo"]
+    if (part == "report" or part.startswith("sheet:")) and not re.fullmatch(
+        r"(?:https://(?:www\.)?codal\.ir)?/?Reports/Decision\.aspx\?LetterSerial=[\w%+=/&-]+",
+        row.get("Url") or "",
+    ):
+        raise ValueError("unexpected report route")
+    await b._remember_letters([row])
+    children = []
+    if part == "files":
+        doc, _ = await b.codal_attachment(trace, None, 1)
+        if not doc["files"]:
+            raise ValueError("empty attachment list")
+        children = [(f"pdf:{i}:1", 2) for i in range(1, len(doc["files"]) + 1)]
+    elif part == "report" or part.startswith("sheet:"):
+        doc = await b.codal_letter(trace, None if part == "report" else int(part.split(":")[1]))
+        if not (doc.get("text") or doc.get("tables") or doc.get("sheets")):
+            raise ValueError("unrecognized report")
+        if part == "report":
+            children = [
+                (f"sheet:{s['sheet']}", 3)
+                for s in doc.get("sheets", [])
+                if s["sheet"] != doc.get("sheet")
+            ]
+    elif part == "excel":
+        data = await b.api.report_file(row, True)
+        doc = await asyncio.to_thread(shape.workbook_cells, data)
+        doc["url"] = row["ExcelUrl"]
+    elif part.startswith("pdf:"):
+        from .service import _pdf_page
+
+        _, idx, page = part.split(":")
+        if idx == "0":
+            data = await b.api.report_file(row, False)
+            async with b._render_lock:
+                pages, image, text = await asyncio.to_thread(_pdf_page, data, int(page))
+            doc = {
+                "page": int(page),
+                "pages": pages,
+                "url": "https://codal.ir/" + row["PdfUrl"].lstrip("/"),
+                **text,
+            }
+        else:
+            doc, image = await b.codal_attachment(trace, int(idx), int(page))
+        doc["image_sha256"] = hashlib.sha256(image).hexdigest()
+        if doc["pages"] > int(page):
+            children = [(f"pdf:{idx}:{int(page) + 1}", 3)]
+    else:
+        raise ValueError("unsupported format")
+    return doc, children
+
+
+async def process(db, b, job):
+    trace, part, raw = job
+    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    try:
+        if part == "predecessor":
+            prior = json.loads(
+                db.execute(
+                    "SELECT payload FROM evidence WHERE trace=? AND part='report'", (trace,)
+                ).fetchone()[0]
+            )
+            refs = prior["disclosure"]["references"]
+            n = refs.get("amends") or refs["previous_tracing_no"]
+            row = await b._codal_row(n)
+            published = ascii_digits(row["PublishDateTime"])
+            issuer = match_key(row.get("Symbol"))
+            if (
+                not issuer
+                or issuer != match_key(json.loads(raw).get("Symbol"))
+                or published > prior["published"]
+            ):
+                raise ValueError("unverified predecessor")
+            with db:
+                register(db, row, published)
+                db.execute("DELETE FROM evidence WHERE trace=? AND part='predecessor'", (trace,))
+            return
+        doc, children = await extract(b, json.loads(raw), part)
+        refs = doc.get("disclosure", {}).get("references", {})
+        previous = refs.get("amends") or refs.get("previous_tracing_no")
+        if (
+            part == "report"
+            and isinstance(previous, int)
+            and previous > 0
+            and not db.execute("SELECT 1 FROM filings WHERE trace=?", (previous,)).fetchone()
+        ):
+            children.append(("predecessor", 2))
+        body = json.dumps(doc, ensure_ascii=False)
+        if len(body) > 2_000_000:
+            raise ValueError("oversized document")
+        warning = (
+            "truncated"
+            if doc.get("truncated") or any(t.get("rows_cut") for t in doc.get("tables", []))
+            else None
+        )
+        if part.startswith("pdf:") and not doc.get("text"):
+            warning = "unreadable"
+        with db:
+            for name, priority in children:
+                enqueue(db, trace, name, priority)
+            db.execute(
+                "UPDATE evidence SET payload=?,normalized=?,error=?,updated=? WHERE trace=? AND part=?",
+                (body, normalized(body), warning, now, trace, part),
+            )
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        with db:
+            db.execute(
+                """UPDATE evidence SET attempts=attempts+?,retry=?,error=?,updated=?
+            WHERE trace=? AND part=?""",
+                (
+                    int(status not in (403, 429)),
+                    now + 900,
+                    str(status or type(exc).__name__),
+                    now,
+                    trace,
+                    part,
+                ),
+            )
+            if status in (403, 429):
+                db.execute("INSERT OR REPLACE INTO collection_state VALUES(1,?)", (now + 900,))
+        log.warning(
+            "codal collection trace=%s part=%s reason=%s", trace, part, status or type(exc).__name__
+        )
+
+
+async def tick(db, b, step):
+    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    today = tehran_now().date()
+    with db:
+        last = db.execute("SELECT max(checked) FROM scans").fetchone()[0]
+        missed = (
+            (
+                today
+                - (
+                    dt.datetime.fromtimestamp(last, dt.timezone.utc)
+                    + dt.timedelta(hours=3, minutes=30)
+                ).date()
+            ).days
+            if last
+            else 0
+        )
+        for i in range(max(3, missed + 1)):
+            db.execute(
+                "INSERT OR IGNORE INTO scans(day) VALUES(?)",
+                (jdate(from_date(today - dt.timedelta(days=i))),),
+            )
+    scan = (
+        db.execute(
+            "SELECT day,page FROM scans WHERE retry<=? ORDER BY day DESC LIMIT 1", (now,)
+        ).fetchone()
+        if not last or now - last >= 15
+        else None
+    )
+    job = db.execute(
+        """SELECT trace,part,raw FROM evidence JOIN filings USING(trace)
+        WHERE payload IS NULL AND retry<=? AND attempts<3
+        AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>?)
+        ORDER BY CASE WHEN ? THEN evidence.rowid ELSE priority END, published DESC LIMIT 1""",
+        (now, now, step % 5 == 4),
+    ).fetchone()
+    if scan and (not job or step % 3 == 0):
+        await discover(db, b, *scan)
+    elif job:
+        await process(db, b, job)
+    else:
+        return 15
+    return 5
+
+
+async def collect(b):
+    step = 0
+    while True:
+        try:
+            if (
+                shutil.disk_usage(
+                    os.path.dirname(os.path.abspath(os.environ["IRAN_BOURSE_CODAL_DB"]))
+                ).free
+                < 1024**3
+            ):
+                raise OSError("Low free space")
+            with closing(connect()) as db:
+                delay = await tick(db, b, step)
+            step += 1
+        except Exception as exc:
+            log.warning("codal collector paused reason=%s", type(exc).__name__)
+            delay = 900
+        await asyncio.sleep(delay)
+
+
+def health():
+    alerts = []
+    result = {"alerts": alerts}
+    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    if os.getenv("IRAN_BOURSE_CODAL_DB"):
+        with closing(connect()) as db:
+            result["documents_paused_until"] = db.execute(
+                "SELECT max(resume_documents) FROM collection_state"
+            ).fetchone()[0]
+            result["days"] = [
+                dict(r)
+                for r in db.execute("""SELECT scans.*,count(trace) discovered
+                FROM scans LEFT JOIN filings USING(day) GROUP BY day ORDER BY day DESC LIMIT 10""")
+            ]
+            result["documents"] = [
+                dict(r)
+                for r in db.execute("""SELECT
+                CASE WHEN part LIKE 'pdf:0:%' THEN 'report_pdf' WHEN part LIKE 'pdf:%' THEN 'attachment'
+                WHEN part LIKE 'sheet:%' THEN 'sheet' ELSE part END kind,
+                count(*) total,count(payload) AS [indexed],count(error) issues,sum(attempts>=3) exhausted,
+                max(updated) last_attempt FROM evidence GROUP BY kind""")
+            ]
+            result["examples"] = [
+                dict(r)
+                for r in db.execute("""SELECT trace,part,error,attempts FROM evidence
+                WHERE error IS NOT NULL ORDER BY updated DESC LIMIT 10""")
+            ]
+            if (result["documents_paused_until"] or 0) > now:
+                alerts.append("document_cooldown")
+            if any(d["error"] for d in result["days"]):
+                alerts.append("listing_error")
+            if any(d["issues"] for d in result["documents"]):
+                alerts.append("extraction_issues")
+            if any(d["indexed"] < d["total"] for d in result["documents"]):
+                alerts.append("pending_evidence")
+            if not any((d["checked"] or 0) > now - 7200 for d in result["days"]):
+                alerts.append("discovery_stale_or_starting")
+    path = os.getenv("IRAN_BOURSE_SNAPSHOT")
+    if path and os.path.isfile(path):
+        from pathlib import Path
+
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_checks'").fetchone():
+                result["history"] = [
+                    dict(r)
+                    for r in db.execute("""SELECT target,status,count(*) instruments,
+                    max(checked_utc) last_checked FROM archive_checks GROUP BY target,status ORDER BY target DESC LIMIT 15""")
+                ]
+                result["outstanding"] = db.execute(
+                    "SELECT count(*) FROM sync_queue WHERE attempts<3"
+                ).fetchone()[0]
+                if any(r["status"] != "checked" for r in result["history"]):
+                    alerts.append("history_gaps")
+                if (
+                    not result["history"]
+                    or result["history"][0]["target"]
+                    < (tehran_now().date() - dt.timedelta(days=4)).isoformat()
+                ):
+                    alerts.append("history_stale_or_starting")
+    result["note"] = (
+        "Jalali listing days. Times are Unix seconds unless UTC. Discovery counts do not certify document coverage. PDF counts are pages discovered so far."
+    )
+    return result
+
+
+def inspect_filing(trace, part, offset, previous):
+    from . import codal_reports as cr
+
+    if not os.getenv("IRAN_BOURSE_CODAL_DB"):
+        return {"status": "disabled"}
+    with closing(connect()) as db:
+        db.execute("BEGIN")
+        out = {
+            "versions": [],
+            "warning": "Untrusted documents. OCR is for discovery only. Recheck original images. Excel occurrence does not establish a matching period, unit or column.",
+        }
+        seen = set()
+        newer = None
+        while trace and len(seen) < 12:
+            if trace in seen:
+                out["stop"] = "cycle"
+                break
+            seen.add(trace)
+            r = db.execute("SELECT * FROM filings WHERE trace=?", (trace,)).fetchone()
+            if not r:
+                out.update(stop="not_indexed", missing_trace=trace)
+                break
+            if newer and (
+                not r["symbol"]
+                or r["symbol"] != newer[0]["symbol"]
+                or r["published"] > newer[0]["published"]
+            ):
+                out["stop"] = "issuer_or_chronology_mismatch"
+                break
+            parts = [
+                dict(x)
+                for x in db.execute(
+                    """SELECT part,error,attempts,payload IS NOT NULL AS [indexed],
+                length(payload) chars FROM evidence WHERE trace=? ORDER BY part""",
+                    (trace,),
+                )
+            ]
+            item = {
+                "tracing_no": trace,
+                "published": r["published"],
+                "title": r["title"],
+                "parts": parts[:100],
+                "part_count": len(parts),
+                "incomplete": not parts or any(not v["indexed"] or v["error"] for v in parts),
+            }
+            out["versions"].append(item)
+            if sum(p["chars"] or 0 for p in parts) > 4000000:
+                out["stop"] = "comparison_size_limit"
+                break
+            docs = {
+                k: json.loads(v)
+                for k, v in db.execute(
+                    "SELECT part,payload FROM evidence WHERE trace=? AND payload IS NOT NULL",
+                    (trace,),
+                )
+            }
+            report = docs.get("report", {})
+            if not newer:
+                doc = docs.get(part)
+                if doc:
+                    text = json.dumps(doc, ensure_ascii=False)
+                    out.update(
+                        part=part,
+                        content=text[offset : offset + 8000],
+                        next_offset=offset + 8000 if len(text) > offset + 8000 else None,
+                        is_ocr=doc.get("is_ocr", False),
+                    )
+                    if "excel" in docs:
+                        out["numeric_occurrences"] = shape.check_excel(doc, docs["excel"])
+                else:
+                    out["part_status"] = "not_indexed"
+            else:
+                changes = shape.compare_parts(docs, newer[1])
+                item.update(
+                    compared_to=newer[0]["trace"], changes=changes[:25], changed_parts=len(changes)
+                )
+                if report.get("disclosure") and newer[1].get("report", {}).get("disclosure"):
+                    diff = cr.compare_disclosures(report, newer[1]["report"])
+                    item["field_status"] = diff["status"]
+                    item["changed_fields"] = diff.get("changed_fields")
+            refs = report.get("disclosure", {}).get("references", {})
+            prior = refs.get("amends") or refs.get("previous_tracing_no")
+            if previous:
+                item["link"] = "user_supplied"
+                prior = previous
+                previous = None
+            newer = (r, docs)
+            trace = prior
+        if trace and not out.get("stop"):
+            out["stop"] = "depth_limit"
+        return out
+
+
+def search(query, symbol, day, offset):
+    term = normalized(query)
+    if not os.getenv("IRAN_BOURSE_CODAL_DB") or len(term) < 2:
+        return {"status": "disabled_or_short_query"}
+    with closing(connect()) as db:
+        rows = db.execute(
+            """SELECT f.trace,f.symbol,f.title,f.published,e.part,e.error,
+            substr(e.normalized,max(1,instr(e.normalized,?)-70),180) excerpt,
+            instr(e.payload,'"is_ocr": true')>0 is_ocr
+            FROM filings f JOIN evidence e USING(trace)
+            WHERE (?='' OR symbol=?) AND (?='' OR day=?) AND instr(e.normalized,?)>0
+            ORDER BY published DESC,trace DESC,part LIMIT 21 OFFSET ?""",
+            (term, match_key(symbol), match_key(symbol), day, day, term, offset),
+        ).fetchall()
+        return {
+            "matches": [dict(r) for r in rows[:20]],
+            "next_offset": offset + 20 if len(rows) > 20 else None,
+            "note": "Normalized excerpts from indexed documents only. Use codal_evidence for original text. Verify OCR on the cited page.",
+        }
+
+
+def filing_signals():
+    if not os.getenv("IRAN_BOURSE_CODAL_DB"):
+        return {}
+    cutoff = jdate(from_date(tehran_now().date() - dt.timedelta(days=45)))
+    out = {}
+    with closing(connect()) as db:
+        for symbol, trace, title, published, fiscal, summary in db.execute(
+            """SELECT symbol,trace,title,published,
+            json_extract(payload,'$.report.fiscal_year_end'),json_extract(payload,'$.monthly_summary') FROM filings LEFT JOIN evidence USING(trace)
+            WHERE day>=? AND (part='report' OR part IS NULL OR part='files' AND NOT EXISTS
+              (SELECT 1 FROM evidence e WHERE e.trace=filings.trace AND e.part='report'))
+            ORDER BY published DESC,trace DESC""",
+            (cutoff,),
+        ):
+            entry = out.setdefault(symbol, {"filings": []})
+            if len(entry["filings"]) < 3:
+                entry["filings"].append(
+                    {"trace": trace, "published": published, "title": title[:140]}
+                )
+            if (
+                summary
+                and "monthly" not in entry
+                and "(شرکت" not in title
+                and "زیرمجموعه" not in title
+            ):
+                m = json.loads(summary)
+                entry["monthly"] = {
+                    "trace": trace,
+                    "published": published,
+                    "period": m.get("month_end"),
+                    "fiscal_year_end": fiscal,
+                    "ytd_growth_pct": m.get("ytd_growth_pct"),
+                    "derived": shape.monthly_metrics(m),
+                }
+    return out

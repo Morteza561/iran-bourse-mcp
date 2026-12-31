@@ -1010,3 +1010,297 @@ def shape_statistics(rows: list[dict]) -> list[dict]:
             }
         )
     return out
+
+
+def workbook_cells(data: bytes) -> dict:
+    """Bounded XLSX reader. Read cached values only, never macros, formulas or relationships."""
+    import io
+    import zipfile
+    from xml.etree import ElementTree
+
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        names = book.namelist()
+        if (
+            len(names) > 400
+            or len(set(names)) != len(names)
+            or sum(i.file_size for i in book.infolist()) > 16 * 1024**2
+        ):
+            raise ValueError("workbook size")
+
+        def xml(name):
+            raw = book.read(name).decode("utf-8-sig")
+            if "<!" in raw or "\x00" in raw or len(raw) > 4_000_000:
+                raise ValueError("unsupported XML")
+            return ElementTree.fromstring(raw)
+
+        def string(node):
+            return "".join(t.text or "" for t in node.iterfind(".//{*}t"))
+
+        strings = (
+            [string(i) for i in xml("xl/sharedStrings.xml").findall("{*}si")]
+            if "xl/sharedStrings.xml" in names
+            else []
+        )
+        cells = {}
+        size = 0
+        for path in names:
+            if not re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", path):
+                continue
+            for cell in xml(path).iterfind(".//{*}c"):
+                value = cell.findtext("{*}v")
+                if cell.get("t") == "inlineStr":
+                    value = string(cell)
+                elif cell.get("t") == "s":
+                    if not value or not value.isdigit():
+                        raise ValueError("invalid string")
+                    value = strings[int(value)]
+                if not value:
+                    continue
+                addr = cell.attrib["r"]
+                if not re.fullmatch("[A-Z]{1,3}[1-9][0-9]{0,6}", addr):
+                    raise ValueError("bad cell")
+                size += len(value)
+                if size > 800000 or len(cells) >= 30000:
+                    raise ValueError("cell budget")
+                cells[path.split("/")[-1][:-4] + "!" + addr] = value
+    if not cells:
+        raise ValueError("no cells")
+    return {
+        "cells": cells,
+        "text_method": "xlsx_cached",
+        "is_ocr": False,
+        "note": "Physical worksheet IDs. Cached values, no formula recalculation or formatting.",
+    }
+
+
+def compare_parts(old, new):
+    """Compare content at the same document position. Never infer issuer or period from numbers."""
+    from .text import match_key
+
+    changes = []
+    for part in sorted(old.keys() | new.keys()):
+        a, b = old.get(part), new.get(part)
+        if not a or not b:
+            changes.append({"part": part, "status": "missing_or_unread"})
+            continue
+        if part.startswith("pdf:"):
+            if a.get("image_sha256") != b.get("image_sha256"):
+                changes.append(
+                    {"part": part, "status": "rendered_page_changed", "verify_image": True}
+                )
+        elif part == "files":
+            if a["files"] != b["files"]:
+                changes.append({"part": part, "status": "manifest_changed"})
+        elif part == "excel":
+            left, right = a["cells"], b["cells"]
+            cells = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
+            if cells:
+                changes.append({"part": part, "changed_cells": len(cells), "examples": cells[:10]})
+        else:
+            if a.get("text") != b.get("text"):
+                changes.append({"part": part, "status": "text_changed"})
+            if a.get("tables") == b.get("tables"):
+                continue
+
+            def values(doc):
+                mapped = {}
+                report = doc.get("report", {})
+                for t in doc.get("tables", []):
+                    for row in t["rows"]:
+                        key = (
+                            report.get("period_end"),
+                            report.get("period_months"),
+                            report.get("consolidated"),
+                            t.get("code"),
+                            match_key(t.get("title")),
+                            match_key(row["label"]),
+                            t.get("unit_note") or doc.get("unit_note"),
+                            str(t["columns"]),
+                        )
+                        if not key[5] or key in mapped:
+                            return {}
+                        mapped[key] = row["values"]
+                return mapped
+
+            left, right = values(a), values(b)
+            if not left or left.keys() != right.keys():
+                changes.append({"part": part, "status": "table_structure_or_scope_changed"})
+            else:
+                changed = [k for k in left if left[k] != right[k]]
+                changes.append(
+                    {
+                        "part": part,
+                        "changed_rows": len(changed),
+                        "examples": [
+                            {
+                                "label": k[5],
+                                "unit": k[6],
+                                "before": left[k][:8],
+                                "after": right[k][:8],
+                            }
+                            for k in changed[:5]
+                        ],
+                    }
+                )
+    return changes
+
+
+def check_excel(report, excel):
+    """A number recurring in Excel is corroborating evidence only. Keep the original cell addresses."""
+    addresses = defaultdict(list)
+    for cell, value in excel["cells"].items():
+        addresses[ascii_digits(value).replace(",", "").removesuffix(".0")].append(cell)
+    values = {k: v.get("current") for k, v in report.get("key_items", {}).get("items", {}).items()}
+    values.update(
+        {
+            k: v
+            for k, v in report.get("monthly_summary", {}).items()
+            if k in ("month_sales", "ytd_sales")
+        }
+    )
+    return [
+        {"item": k, "reported": n, "xlsx_cells": addresses.get(str(n).removesuffix(".0"), [])[:5]}
+        for k, n in values.items()
+        if isinstance(n, (int, float)) and n != 0
+    ]
+
+
+def monthly_metrics(report):
+    """Ratios within one reporting period. Never pool quantities across products."""
+
+    def pct(a, b):
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b > 0:
+            return round(100 * a / b, 2)
+        return None
+
+    bank = report.get("bank")
+    if bank:
+        return {
+            "template": "bank",
+            "net_share_of_loan_interest_pct": pct(
+                bank.get("net_interest_month"), bank.get("loan_interest_month")
+            ),
+            "repayment_to_grants_pct": pct(
+                abs(bank["loans_repaid_month"])
+                if bank.get("loans_repaid_month") is not None
+                else None,
+                bank.get("loans_granted_month"),
+            ),
+        }
+    totals = report.get("totals") or {}
+    amounts = {k.replace(" ", "").replace("‌", ""): v.get("month_amount") for k, v in totals.items()}
+    if "حقبیمهصادره" in amounts and "خسارتپرداختی" in amounts:
+        return {
+            "template": "insurance",
+            "paid_to_written_pct": pct(amounts["خسارتپرداختی"], amounts["حقبیمهصادره"]),
+        }
+    sales = report.get("month_sales")
+    subs = report.get("subtotals") or {}
+    if subs:
+        vals = [r.get("month_amount") for r in subs.values()]
+        exported = subs.get("جمع فروش صادراتی", {}).get("month_amount")
+        products = [
+            r["month_amount"]
+            for r in report.get("products", [])
+            if r.get("month_amount") is not None
+        ]
+        return {
+            "template": "production",
+            "export_pct": pct(exported, sales),
+            "largest_product_line_pct": pct(max(products, default=None), sales),
+            "sales_less_subtotals": sales - sum(vals)
+            if sales is not None and None not in vals
+            else None,
+        }
+    lines = [
+        x["month_amount"] for x in report.get("products", []) if x.get("month_amount") is not None
+    ]
+    return {"template": "other", "largest_line_pct": pct(max(lines, default=None), sales)}
+
+
+def daily_screen(rows, clients, filings, min_value, sector):
+    from statistics import median
+
+    from .text import match_key
+
+    by_code = {}
+    for c in clients:
+        code = str(c["insCode"])
+        by_code[code] = None if code in by_code else c
+    stocks = [r for r in rows if r.get("security_type") in ("سهام", "بازار پایه فرابورس")]
+    peers = defaultdict(list)
+    for r in stocks:
+        if r.get("sector_code") and (r.get("pe") or 0) > 0 and r.get("volume"):
+            peers[r["sector_code"]].append(r["pe"])
+    results = []
+    skipped = defaultdict(int)
+    for r in stocks:
+        group = r.get("sector_code")
+        if sector and group != sector:
+            continue
+        volume = r.get("volume")
+        if not volume or not r.get("value") or r["value"] < min_value:
+            skipped["no_trade_or_below_minimum"] += 1
+            continue
+        flow = by_code.get(str(r["ins_code"]))
+        if not flow or any(
+            any(
+                not isinstance(flow.get(f"{side}_{kind}_Volume"), (int, float))
+                or flow[f"{side}_{kind}_Volume"] < 0
+                for kind in ("I", "N")
+            )
+            or flow[f"{side}_I_Volume"] + flow[f"{side}_N_Volume"] != volume
+            for side in ("buy", "sell")
+        ):
+            skipped["missing_or_inconsistent_flow"] += 1
+            continue
+        net = flow["buy_I_Volume"] - flow["sell_I_Volume"]
+        filings_for_symbol = filings.get(match_key(r["symbol"]), {})
+        results.append(
+            {
+                "symbol": r["symbol"],
+                "ins_code": r["ins_code"],
+                "industry": r.get("industry"),
+                "sector_code": group,
+                "value_rial": r["value"],
+                "net_individual_shares": int(net),
+                "estimated_net_individual_rial": round(net * r["value"] / volume),
+                "pe": r.get("pe"),
+                "eps_rial": r.get("eps"),
+                "sector_positive_pe_median": median(peers[group])
+                if len(peers[group]) >= 4
+                else None,
+                "sector_sample": len(peers[group]),
+                "at_limit": bool(r.get("at_upper_limit") or r.get("at_lower_limit")),
+                **filings_for_symbol,
+            }
+        )
+    growth = defaultdict(list)
+    for row in results:
+        monthly = row.get("monthly", {})
+        key = (
+            row["sector_code"],
+            monthly.get("period"),
+            monthly.get("fiscal_year_end"),
+            monthly.get("derived", {}).get("template"),
+        )
+        if all(key) and monthly.get("ytd_growth_pct") is not None:
+            growth[key].append(row)
+    for cohort in growth.values():
+        if len(cohort) >= 4:
+            baseline = median(x["monthly"]["ytd_growth_pct"] for x in cohort)
+            for x in cohort:
+                x["sector_ytd_growth_sample"] = len(cohort)
+                x["estimated_ytd_growth_vs_median_pp"] = round(
+                    x["monthly"]["ytd_growth_pct"] - baseline, 2
+                )
+    results.sort(key=lambda r: (-r["estimated_net_individual_rial"], r["ins_code"]))
+    return {
+        "stock_universe": len(stocks),
+        "matched": len(results),
+        "excluded": dict(skipped),
+        "rows": results,
+        "with_filings": sum("filings" in r for r in results),
+        "with_monthly": sum("monthly" in r for r in results),
+        "note": "Undated bulk feeds. Net rial estimated at VWAP. Sector median includes issuer. Indexed filings may lag or include amendments. Verify before use.",
+    }

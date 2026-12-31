@@ -9,6 +9,17 @@ from math import ceil
 
 _counts = ContextVar("request_counts", default=None)
 _recent = defaultdict(lambda: deque(maxlen=200))
+_totals = Counter()
+
+
+def summary():
+    hits = sum(_totals[k] for k in ("memory", "disk", "shared"))
+    reads = hits + _totals["miss"]
+    return {
+        "since_process_start": dict(_totals),
+        "document_hit_pct": round(100 * hits / reads, 1) if reads else None,
+        "recent_p95_ms": {k: sorted(v)[ceil(0.95 * len(v)) - 1] for k, v in _recent.items() if v},
+    }
 
 
 def count(event):
@@ -35,6 +46,8 @@ def measure(tool):
         outcome = "partial" if counts["partial"] else "ok"
     finally:
         _counts.reset(token)
+        _totals.update(counts)
+        _totals["outcome_" + outcome] += 1
         elapsed = round(1000 * (time.monotonic() - started), 1)
         _recent[tool].append(elapsed)
         window = sorted(_recent[tool])

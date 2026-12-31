@@ -1,0 +1,188 @@
+import io
+import json
+import zipfile
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from iran_bourse_mcp import codal_reports as cr
+from iran_bourse_mcp import evidence as e
+from iran_bourse_mcp import research, shape
+from iran_bourse_mcp.client import UpstreamError
+
+DAY = "1405/10/09"
+ROW = dict(
+    TracingNo=1,
+    Symbol="كيان",
+    Title="سود",
+    PublishDateTime=DAY + " 10:00:00",
+    HasHtml=True,
+    Url="/Reports/Decision.aspx?LetterSerial=abc",
+)
+FIX = Path(__file__).parent / "fixtures" / "codal"
+
+
+async def test_resume(monkeypatch, tmp_path):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    b = AsyncMock()
+    with closing(e.connect()) as db:
+        b.api.codal_search.return_value = dict(Letters=[ROW], Page=2, Total=2)
+        await e.discover(db, b, DAY, 1)
+        await e.discover(db, b, DAY, 1)
+        b.api.codal_search.side_effect = UpstreamError("stop", status=429)
+        with pytest.raises(UpstreamError):
+            await e.discover(db, b, DAY, 2)
+    assert e.health()["days"][0]["page"] == 2
+    with closing(e.connect()) as db:
+        e.ingest(db, DAY, 2, dict(Letters=[ROW], Page=2, Total=2), 10)
+        assert e.health()["days"][0]["error"] == "count_mismatch"
+        with pytest.raises(ValueError):
+            e.ingest(
+                db,
+                DAY,
+                2,
+                dict(Letters=[dict(ROW, TracingNo=2), dict(ROW, Title="")], Page=2, Total=2),
+                10,
+            )
+        assert e.health()["days"][0]["discovered"] == 1
+        e.ingest(db, DAY, 2, dict(Letters=[dict(ROW, TracingNo=2)], Page=2, Total=2), 10)
+        b.codal_letter.return_value = {"text": "درآمد ۱۲۳", "tracing_no": 1}
+        await e.process(db, b, (1, "report", json.dumps(ROW)))
+        b.codal_letter.side_effect = ValueError("broken")
+        await e.process(db, b, (2, "report", json.dumps(ROW)))
+        assert e.inspect_filing(2, "report", 0, 1)["versions"][0]["incomplete"]
+        assert e.search("درآمد123", "کیان", DAY, 0)["matches"][0]["trace"] == 1
+        assert e.health()["documents"][0]["issues"] == 1
+        assert e.health()["days"][0]["discovered"] == 2
+
+
+def test_workbook():
+    def book(xml):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as z:
+            z.writestr("xl/worksheets/sheet1.xml", xml)
+        return stream.getvalue()
+
+    doc = shape.workbook_cells(book('<worksheet><c r="A2"><f>6*7</f><v>42</v></c></worksheet>'))
+    assert shape.check_excel({"monthly_summary": {"month_sales": 42}}, doc)[0]["xlsx_cells"] == [
+        "sheet1!A2"
+    ]
+    with pytest.raises(ValueError):
+        shape.workbook_cells(book("<!DOCTYPE broken><x/>"))
+    assert (
+        shape.compare_parts({"excel": doc}, {"excel": {"cells": {"sheet1!A2": "43"}}})[0][
+            "changed_cells"
+        ]
+        == 1
+    )
+
+
+def test_statements():
+    def load(name):
+        return cr.datasource((FIX / (name + ".html")).read_text(encoding="utf8"))
+
+    inc = cr.statement(cr.grids(load("statement_income"))[0], "income")
+    assert inc["checks"]["current"]["balanced"]
+    assert shape.monthly_metrics(cr.monthly(load("monthly")))["sales_less_subtotals"] == 0
+    assert (
+        shape.monthly_metrics(cr.monthly(load("bank_monthly")))["repayment_to_grants_pct"] == 42.54
+    )
+
+
+def test_market():
+    row = dict(
+        symbol="فولاد", ins_code="1", security_type="سهام", volume=10, value=1000, sector_code="27"
+    )
+    flow = dict(insCode="1", buy_I_Volume=8, buy_N_Volume=2, sell_I_Volume=2, sell_N_Volume=8)
+    assert (
+        shape.daily_screen([row], [flow], {}, 0, "")["rows"][0]["estimated_net_individual_rial"]
+        == 600
+    )
+    assert shape.daily_screen([dict(row, volume=9)], [flow], {}, 0, "")["matched"] == 0
+
+
+def test_walk_forward():
+    rows = [
+        dict(id="a", date=d, review_only=True, price_liquidity_pass=True)
+        for d in ("2026-01-03", "2026-01-04")
+    ]
+    flags = {
+        s + "_" + k: v
+        for s in ("entry", "exit")
+        for k, v in (
+            ("halted", "0"),
+            ("limit_blocked", "0"),
+            ("value_rial", "200"),
+            ("tradable", "1"),
+        )
+    }
+    prices = [
+        dict(
+            id="a",
+            signal_date=r["date"],
+            entry_date="2026-01-05",
+            exit_date="2026-01-06",
+            adjusted_open="100",
+            adjusted_close="110",
+            **flags,
+        )
+        for r in rows
+    ]
+    prices[1]["exit_limit_blocked"] = "1"
+    result = research.walk_forward(rows, prices, 10, 20, 100)
+    assert result["paired_periods"] == 1 and rows[1]["forward_status"] == "blocked_exit"
+    assert 9 < rows[0]["estimated_net_return_pct"] < 10
+    prices[0]["published_date"] = "2026-01-07"
+    with pytest.raises(ValueError):
+        research.walk_forward(rows, prices)
+
+
+async def test_worker_pause_is_durable(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    b = AsyncMock()
+    today = e.jdate(e.from_date(e.tehran_now().date()))
+    row = dict(ROW, PublishDateTime=today + " 11:00:00")
+    b.api.codal_search.return_value = dict(Letters=[row], Page=1, Total=1)
+    b.codal_letter.side_effect = UpstreamError("stop", status=429)
+    with closing(e.connect()) as db:
+        await e.tick(db, b, 0)
+        await e.tick(db, b, 1)
+    with closing(e.connect()) as db:
+        await e.tick(db, b, 2)
+    assert b.codal_letter.await_count == 1
+    assert e.health()["examples"][0]["attempts"] == 0
+    assert e.health()["documents_paused_until"] > 0
+
+
+def test_peer_periods():
+    rows = [
+        dict(
+            symbol=str(i),
+            ins_code=str(i),
+            security_type="سهام",
+            volume=10,
+            value=1000,
+            sector_code="27",
+        )
+        for i in range(5)
+    ]
+    clients = [
+        dict(insCode=str(i), buy_I_Volume=8, buy_N_Volume=2, sell_I_Volume=2, sell_N_Volume=8)
+        for i in range(5)
+    ]
+    filings = {
+        str(i): {
+            "monthly": {
+                "fiscal_year_end": "1405/12/29",
+                "period": "1405/09/30" if i < 4 else "1405/08/30",
+                "derived": {"template": "production"},
+                "ytd_growth_pct": i * 10,
+            }
+        }
+        for i in range(5)
+    }
+    results = shape.daily_screen(rows, clients, filings, 0, "")["rows"]
+    assert results[0]["estimated_ytd_growth_vs_median_pp"] == -15
+    assert "sector_ytd_growth_sample" not in results[4]

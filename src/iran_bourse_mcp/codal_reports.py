@@ -545,6 +545,15 @@ def statement(g: dict, kind: str, fiscal_year_end: str | None = None) -> dict:
                 delta = assets - debts - equity
                 checks[role] = {"balanced": delta == 0, "assets_less_liabilities_and_equity": delta}
         out["checks"] = checks
+    elif kind == "income":
+        checks = {}
+        for role in roles:
+            sales, cost, gross = (items.get(k, {}).get(role) for k in ("revenue", "cost_of_revenue", "gross_profit"))
+            if None not in (sales, cost, gross):
+                delta = sales + cost - gross
+                checks[role] = {"balanced": delta == 0, "revenue_plus_signed_cost_less_gross_profit": delta}
+        if checks:
+            out["checks"] = checks
     if notes:
         out["notes"] = notes
     return out

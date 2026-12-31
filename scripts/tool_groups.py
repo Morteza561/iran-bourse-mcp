@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 GROUPS = {
+    "Research": ["research_health", "historical_universe", "codal_evidence", "codal_archive_search", "daily_research"],
     "Market": ["market_status", "market_overview", "indices", "market_watch", "top_movers", "industry_summary", "index_contributors", "market_snapshot", "market_holder_moves", "supervisor_messages"],
     "Screener": ["screen_stocks", "screener_reference"],
     "Indices and funds": ["index_history", "index_constituents", "fund_ranking"],
@@ -17,6 +18,9 @@ GROUPS = {
 
 # Persian one-liners for the website's tool explorer
 FA = {
+    "research_health": "سلامت داده‌های پژوهش", "historical_universe": "پوشش تاریخی نمادها",
+    "codal_evidence": "مستندات و تغییرات اطلاعیه", "codal_archive_search": "جست‌وجوی متن و پیوست‌های کدال",
+    "daily_research": "بررسی روزانه بازار و اطلاعیه‌ها",
     "market_status": "وضعیت بازار", "market_overview": "نمای کلی بازار", "indices": "شاخص‌ها و شاخص صنایع",
     "market_watch": "دیده‌بان کل بازار (سهام، صندوق، اوراق، اختیار، آتی)", "top_movers": "بیشترین رشد/ریزش، صف خرید و فروش، ورود پول حقیقی",
     "industry_summary": "خلاصه گروه‌های صنعتی و ورود پول حقیقی هر صنعت", "index_contributors": "بیشترین تأثیر بر شاخص", "market_snapshot": "جدول پایان روز کل بازار",

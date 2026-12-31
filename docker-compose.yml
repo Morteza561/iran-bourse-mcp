@@ -1,6 +1,6 @@
 services:
   codal-fork:
-    image: iran-bourse-codal-fork:0.6.0-research.5
+    image: iran-bourse-codal-fork:0.6.0-research.6
     build: .
     pull_policy: build
     container_name: ${CODAL_CONTAINER:-codal-mcp}
@@ -14,13 +14,14 @@ services:
       IRAN_BOURSE_SNAPSHOT: /home/bourse/data/tse-20261216.sqlite
       IRAN_BOURSE_SEED_SNAPSHOT: '1'
       IRAN_BOURSE_SYNC: '1'
+      IRAN_BOURSE_COLLECT: '1'
       TZ: Asia/Tehran
     volumes: [flow-data:/home/bourse/data]
     ports:
       - "127.0.0.1:${CODAL_PORT:-18080}:8000"
     networks: [nginx]
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket, iran_bourse_mcp; assert iran_bourse_mcp.__version__ == '0.6.0+research.5'; socket.create_connection(('127.0.0.1',8000),3).close()"]
+      test: ["CMD", "python", "-c", "import socket, iran_bourse_mcp; assert iran_bourse_mcp.__version__ == '0.6.0+research.6'; socket.create_connection(('127.0.0.1',8000),3).close()"]
       interval: 30s
       timeout: 5s
       start_period: 15s

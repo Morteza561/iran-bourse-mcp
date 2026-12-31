@@ -1993,6 +1993,7 @@ class Bourse:
         if ds.get("type") == CODAL_MONTHLY:
             summary = cr.monthly(ds)
             out["monthly_summary"] = {k: v for k, v in summary.items() if k not in ("tables",) and k not in out["report"]}
+            out["monthly_summary"]["derived"] = shape.monthly_metrics(summary)
         elif ds.get("type") == CODAL_STATEMENTS and tables:
             name = next((o["name"] for o in out["sheets"] if o["sheet"] == out["sheet"]), "")
             kind = next((k for k in ("income", "balance", "cashflow") if cr.pick_sheet([{"sheet": 0, "name": name}], k, "تلفیقی" in cr.key(name)) == 0), None)
@@ -2178,6 +2179,7 @@ class Bourse:
             if ds is None:
                 continue
             m = cr.monthly(ds)
+            m["derived"] = shape.monthly_metrics(m)
             if "زیرمجموعه" in (m.get("report") or ""):
                 continue
             m["tracing_no"] = r.get("TracingNo")

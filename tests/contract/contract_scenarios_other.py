@@ -179,3 +179,30 @@ def _fundamentals(run):
     # the computed trailing EPS lands close to the exchange's own EPS for a company that has published its statements
     assert abs(v["eps_ttm_estimated"] - m["exchange_eps"]) / m["exchange_eps"] < 0.15
     assert "estimated" in v["note"] or "not published" in v["note"]
+
+
+@scenario("research_health", "research_health")
+def _health(run):
+    assert "recent_p95_ms" in run.out["interactive"]
+
+
+@scenario("historical_universe", "historical_universe", date="2026-11-25")
+def _universe(run):
+    assert run.out["date"] == "2026-11-25"
+    assert isinstance(run.out["rows"], list)
+
+
+@scenario("codal_evidence", "codal_evidence", tracing_no=1663231)
+def _evidence(run):
+    assert run.out.get("status") == "disabled" or "versions" in run.out
+
+
+@scenario("codal_archive_search", "codal_archive_search", query="درآمد")
+def _search(run):
+    assert "matches" in run.out or run.out["status"] == "disabled_or_short_query"
+
+
+@scenario("daily_research", "daily_research", limit=3)
+def _daily(run):
+    assert run.out["stock_universe"] >= run.out["matched"] >= len(run.out["rows"])
+    assert all(r["value_rial"] > 0 for r in run.out["rows"])

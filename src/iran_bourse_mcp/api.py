@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -377,7 +378,22 @@ class TseApi:
             raise UpstreamError("Unsupported Codal attachment link")
         return await self._codal_fetch(url, tracing_no, pdf=True)
 
-    async def _read_pdf(self, url: str) -> bytes:
+    async def report_file(self, row: dict, excel: bool) -> bytes:
+        serial = re.search(r"[?&]LetterSerial=([A-Za-z0-9%+=/-]{12,120})(?:&|$)", row["Url"])
+        if not serial:
+            raise UpstreamError("No Codal serial")
+        key = re.escape(serial[1])
+        if excel:
+            url = row["ExcelUrl"]
+            pattern = rf"https://excel\.codal\.ir/service/Excel/GetAll/{key}/[0-9]+"
+        else:
+            url = "https://codal.ir/" + row["PdfUrl"].lstrip("/")
+            pattern = rf"https://codal\.ir/DownloadFile\.aspx\?hs={key}&ft=1005&let=-?[0-9]+"
+        if not re.fullmatch(pattern, url):
+            raise UpstreamError("Unverified Codal file route")
+        return await self._codal_fetch(url, row["TracingNo"], pdf=not excel, excel=excel)
+
+    async def _read_pdf(self, url: str, excel: bool = False) -> bytes:
         client = self.http._get_client()
         async with client.stream("GET", url, follow_redirects=False, headers={"Accept-Encoding": "identity"}) as response:
             if response.status_code != 200:
@@ -389,13 +405,17 @@ class TseApi:
                 data.extend(chunk)
                 if len(data) > 10 * 1024 * 1024:
                     raise UpstreamError("Attachment exceeds 10 MiB. Use the direct link.")
-            if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
+            if excel and data.startswith(b"PK\x03\x04"):
+                return bytes(data)
+            if excel or not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
                 if b"captcha" in data.lower() or "کد امنیتی".encode() in data:
                     self._codal_blocked_until = time.monotonic() + CODAL_CAPTCHA_COOLDOWN
+                if excel:
+                    raise UpstreamError("No XLSX returned", status=429 if self._codal_blocked_until > time.monotonic() else None)
                 raise UpstreamError("Attachment is not a complete PDF. Use the direct link.")
             return bytes(data)
 
-    async def _codal_fetch(self, full: str, tracing_no: int | None, pdf: bool = False, *, direct: bool = False) -> Any:
+    async def _codal_fetch(self, full: str, tracing_no: int | None, pdf: bool = False, *, direct: bool = False, excel: bool = False) -> Any:
         key = f"codal:{tracing_no}:{full}" if tracing_no else f"t:{full}"
         if direct:
             key = "verified:" + key
@@ -445,6 +465,9 @@ class TseApi:
                 await asyncio.sleep(gap)
             count("miss")
             try:
+                if excel:
+                    # Parsed cells are indexed only after validation. Never cache an unverified ZIP.
+                    return await self._read_pdf(full, excel=True)
                 if pdf:
                     result = await self._read_pdf(full)
                 else:

@@ -43,3 +43,17 @@ The offline replay accepts --buy-bps and --sell-bps for assumed costs on each si
 ## Operations
 
 Portainer logs show per-tool elapsed milliseconds, rolling p50 and p95 over up to 200 calls per process, partial outcomes, HTTP request attempts including redirects, and Codal document hits by tier. The per-call hit percentage covers document reads only. Background history refreshes have separate batch logs.
+
+## Daily collection and research
+
+Compose sets IRAN_BOURSE_COLLECT=1. The first MCP session starts one background task on the service event loop. It shares document pacing, captcha cooldown and rendering locks with interactive reads. It starts with three Tehran calendar days and resumes stored listing pages and unfinished parts. Each page commits atomically. Discovery compares distinct tracing numbers against Codal's reported total. Listing failures pause collection for 15 minutes. Document failures have up to three attempts. Collection pauses below 1 GiB of free disk. The evidence tables share the Codal SQLite file but are independent of expiring cache entries. Monitor disk usage as the index grows.
+
+- research_health shows recent Jalali date coverage, errors, retries, history targets and process metrics. A matched count does not guarantee every file is readable.
+- codal_archive_search searches normalized stored content. Use the returned trace and part in codal_evidence. Results are partial while indexing. Re-read all material OCR claims against original images.
+- codal_evidence returns a paged JSON excerpt and up to twelve linked versions. Use previous for an explicit comparison when the issuer did not supply a machine-readable reference. Comparisons are positional for PDF images and Excel cells. Changed ordering or rendering may cause differences. Check the original period, scope and units. An Excel occurrence cannot verify a value by itself.
+- daily_research uses bulk feeds, includes up to three indexed filing titles per symbol in 45 calendar days and estimates individual net flow using the day's average price. Inspect missing matches. No execution is implied.
+- historical_universe joins dated prices and client data with watch rows captured from this release onward. The timestamp reflects observation. The exchange watch feed does not certify historical listing membership.
+
+## Walk-forward evaluation
+
+Use the existing research command with --walk-forward --forward prices.csv and repeat --additional-snapshot for later signal dates. Supply the original forward columns plus signal_date and, for each of entry and exit, suffixes _tradable, _halted, _limit_blocked and _value_rial. Pass 1 or 0 for each flag. Use --minimum-turnover in rial and --buy-bps and --sell-bps for assumed fees. Optional published_date must be on or before signal_date. Use ISO dates. Adjusted prices and dated execution evidence are caller supplied. Each period compares equal-weight observed returns with eligible peers and reports exclusions. Overlapping periods are not compounded.
