@@ -135,10 +135,9 @@ async def daily_research(
     """Market-wide research ranked by estimated net individual inflow. Includes sector P/E, EPS, liquidity and recent indexed Codal evidence over 45 days."""
     from . import shape
 
-    rows, source = await svc()._market_rows()
-    if source != "tsetmc":
-        raise UpstreamError("Full TSETMC market watch required.")
-    clients = await svc().api.client_type_all()
+    (rows, _), clients = await asyncio.gather(
+        svc()._market_rows(gateway_extras=False), svc().api.client_type_all()
+    )
     signals = await asyncio.to_thread(evidence.filing_signals)
     result = shape.daily_screen(rows, clients, signals, min_value_rial, sector_code)
     result["rows"] = result["rows"][offset : offset + limit]

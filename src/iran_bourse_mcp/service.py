@@ -289,7 +289,7 @@ class Bourse:
             "industry_indices": [] if only_selected else industries,
         }
 
-    async def _market_rows(self) -> tuple[list[dict], str]:
+    async def _market_rows(self, *, gateway_extras: bool = True) -> tuple[list[dict], str]:
         """Every instrument as a shaped row, from the exchange's market-watch feed (about 3,700 rows).
 
         If that feed is unavailable the TSE gateway's 582 ordinary shares are used instead, and the source says so.
@@ -298,6 +298,14 @@ class Bourse:
             feed = await self.api.market_watch_all()
         except (NotAvailable, UpstreamError):
             feed = []
+        if not gateway_extras:
+            if not feed:
+                raise UpstreamError("Full TSETMC market watch required.")
+            try:
+                industries = marketfeed.industry_names(await asyncio.wait_for(self.api.static_data(), 3))
+            except (UpstreamError, NotAvailable, asyncio.TimeoutError):
+                industries = {}
+            return [marketfeed.shape_market_row(r, industries=industries) for r in feed], "tsetmc"
         if not feed:
             return [shape.shape_watch_row(r) for r in await self.api.market_watch()], "tse-gateway"
         static, gateway = await asyncio.gather(self.api.static_data(), self.api.market_watch(), return_exceptions=True)
@@ -1927,7 +1935,7 @@ class Bourse:
                 "note": "Main text only. Use single codal_letter for excerpts/tables and codal_attachment for supporting files. Retry pending numbers after cooldown."}
 
     async def codal_letter(self, tracing_no: int, sheet: int | None = None, page_url: str | None = None,
-                           compare_previous: bool = False) -> dict:
+                           compare_previous: bool = False, *, for_index: bool = False) -> dict:
         if page_url is not None:
             match = re.fullmatch(
                 r"https://(?:www\.)?codal\.ir(/Reports/Decision\.aspx\?LetterSerial="
@@ -1974,7 +1982,11 @@ class Bourse:
                 if page_url is not None or out["has"]["attachment"]:
                     out["note"] = "Read supporting files separately with codal_attachment. Check references for amendments."
                 return out
-            out["text"], truncated = cr.visible_text(html)
+            out["text"], truncated = cr.visible_text(html, limit=500000 if for_index else 12000)
+            options = cr.sheets(html)
+            if for_index or options:
+                out["sheets"] = options
+                out["sheet"] = cr.selected_sheet(html)
             if truncated:
                 out["truncated"] = True
             return out
@@ -1987,7 +1999,7 @@ class Bourse:
             out["listed_capital_million_rial"] = capital
         tables = cr.grids(ds)
         for t in tables:
-            if len(t["rows"]) > MAX_TABLE_ROWS:
+            if not for_index and len(t["rows"]) > MAX_TABLE_ROWS:
                 t["rows"], t["rows_cut"] = t["rows"][:MAX_TABLE_ROWS], len(t["rows"])
         out["tables"] = tables
         if ds.get("type") == CODAL_MONTHLY:

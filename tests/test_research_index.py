@@ -186,3 +186,22 @@ def test_peer_periods():
     results = shape.daily_screen(rows, clients, filings, 0, "")["rows"]
     assert results[0]["estimated_ytd_growth_vs_median_pp"] == -15
     assert "sector_ytd_growth_sample" not in results[4]
+
+
+async def test_auditor_cover_index():
+    from iran_bourse_mcp.service import Bourse
+
+    b = Bourse()
+    b.api.codal_page = AsyncMock(
+        return_value=(FIX / "auditor_sheet.html").read_text("utf8")
+        + "<p>"
+        + ("متن " * 4000)
+        + "</p>"
+    )
+    try:
+        doc, children = await e.extract(b, ROW, "report")
+        assert "sheet:0" in {name for name, _ in children}
+        assert doc["sheet"] == 19 and len(doc["text"]) > 12000
+        assert (await b.codal_letter(1))["truncated"]
+    finally:
+        await b.aclose()

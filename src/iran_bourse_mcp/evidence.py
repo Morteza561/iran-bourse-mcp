@@ -138,7 +138,9 @@ async def extract(b, row, part):
             raise ValueError("empty attachment list")
         children = [(f"pdf:{i}:1", 2) for i in range(1, len(doc["files"]) + 1)]
     elif part == "report" or part.startswith("sheet:"):
-        doc = await b.codal_letter(trace, None if part == "report" else int(part.split(":")[1]))
+        doc = await b.codal_letter(
+            trace, None if part == "report" else int(part.split(":")[1]), for_index=True
+        )
         if not (doc.get("text") or doc.get("tables") or doc.get("sheets")):
             raise ValueError("unrecognized report")
         if part == "report":
@@ -214,7 +216,7 @@ async def process(db, b, job):
         if len(body) > 2_000_000:
             raise ValueError("oversized document")
         warning = (
-            "truncated"
+            "index_limit"
             if doc.get("truncated") or any(t.get("rows_cut") for t in doc.get("tables", []))
             else None
         )
@@ -253,6 +255,12 @@ async def tick(db, b, step):
     now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
     today = tehran_now().date()
     with db:
+        if step == 0:
+            # Revisit old auditor covers whose links to financial sheets were omitted.
+            db.execute("""UPDATE evidence SET error='truncated' WHERE part='report'
+                AND error IS NULL AND payload IS NOT NULL AND json_type(payload,'$.text')='text'
+                AND json_type(payload,'$.sheets') IS NULL AND json_type(payload,'$.disclosure') IS NULL
+                AND trace IN (SELECT trace FROM filings WHERE title LIKE '%مالی%')""")
         last = db.execute("SELECT max(checked) FROM scans").fetchone()[0]
         missed = (
             (
@@ -279,9 +287,9 @@ async def tick(db, b, step):
     )
     job = db.execute(
         """SELECT trace,part,raw FROM evidence JOIN filings USING(trace)
-        WHERE payload IS NULL AND retry<=? AND attempts<3
+        WHERE (payload IS NULL OR error='truncated') AND retry<=? AND attempts<3
         AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>?)
-        ORDER BY CASE WHEN ? THEN evidence.rowid ELSE priority END, published DESC LIMIT 1""",
+        ORDER BY CASE WHEN error='truncated' THEN -1 WHEN ? THEN evidence.rowid ELSE priority END, published DESC LIMIT 1""",
         (now, now, step % 5 == 4),
     ).fetchone()
     if scan and (not job or step % 3 == 0):
