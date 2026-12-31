@@ -123,6 +123,7 @@ Whole-market table (دیده‌بان بازار) of the exchange's own feed: ab
 | `descending` | boolean |  (default `True`) |
 | `limit` | integer | Maximum rows to return (1-700); the server rejects larger values (default `50`) |
 | `detail` | string | 'compact' (default) or 'census' (stock/base ids, trading mode, suspension conflicts and missing names) or 'full' (every field incl. best bid/ask, limits, EPS, base volume, NAV) (default `compact`) |
+| `offset` | integer |  (default `0`) |
 
 ### `top_movers`
 

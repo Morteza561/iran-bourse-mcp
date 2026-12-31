@@ -409,3 +409,5 @@ async def test_partial_census(bourse):
     assert result["partial"] and result["returned"] == 4
     assert all(r["suspended"] is None and r["normal_mode"] is None for r in result["rows"])
     assert (await bourse.trading_status())["partial"]
+    page = await bourse.market_watch(detail="census", offset=1, limit=2)
+    assert page["rows"] == result["rows"][1:3]

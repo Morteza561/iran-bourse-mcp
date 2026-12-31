@@ -312,9 +312,10 @@ async def market_watch(
     descending: bool = True,
     limit: Annotated[int, Field(ge=1, le=700, description="Maximum rows to return (1-700); the server rejects larger values")] = 50,
     detail: Annotated[str, Field(description="'compact' (default) or 'census' (stock/base ids, trading mode, suspension conflicts and missing names) or 'full' (every field incl. best bid/ask, limits, EPS, base volume, NAV)")] = "compact",
+    offset: Annotated[int, Field(ge=0)] = 0,
 ) -> dict:
     """Whole-market table (دیده‌بان بازار) of the exchange's own feed: about 3,700 instruments (shares, base market, funds, bonds, options, futures, rights, commodities) on Bourse and Fara Bourse, filtered, sorted and paged in one call. To find instruments by conditions use screen_stocks."""
-    return await svc().market_watch(market, security_type, industry, board, min_value, only_traded, sort_by, descending, limit, detail)
+    return await svc().market_watch(market, security_type, industry, board, min_value, only_traded, sort_by, descending, limit, detail, offset)
 
 
 @tool()

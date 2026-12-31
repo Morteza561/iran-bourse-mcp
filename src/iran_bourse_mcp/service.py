@@ -344,9 +344,9 @@ class Bourse:
         ]
         return total, rows
 
-    async def _status_lists(self, keys, *, modes=False):
+    async def _status_lists(self, keys):
         async def fetch(key):
-            call = self.api.market_watch_all() if key == "modes" else self.api.supervision_list(*key)
+            call = self.api.supervision_list(*key)
             try:
                 rows = await asyncio.wait_for(call, timeout=6)
             except (asyncio.TimeoutError, UpstreamError, NotAvailable):
@@ -355,8 +355,7 @@ class Bourse:
                 return rows
             return None
 
-        sources = [*keys, *(["modes"] if modes else [])]
-        data = dict(zip(sources, await asyncio.gather(*(fetch(k) for k in sources)), strict=True))
+        data = dict(zip(keys, await asyncio.gather(*(fetch(k) for k in keys)), strict=True))
         missing = [str(k) for k, v in data.items() if not v]
         return {k: v for k, v in data.items() if v}, missing
 
@@ -372,6 +371,7 @@ class Bourse:
         descending: bool = True,
         limit: int = 50,
         detail: str = "compact",
+        offset: int = 0,
     ) -> dict:
         if sort_by not in shape.WATCH_SORT_KEYS:
             raise InputError(f"sort_by must be one of {sorted(shape.WATCH_SORT_KEYS)}")
@@ -379,11 +379,12 @@ class Bourse:
         key = shape.WATCH_SORT_KEYS[sort_by]
         rows.sort(key=lambda r: (r[key] is None, -(r[key] or 0) if descending else (r[key] or 0)))
         matched = len(rows)
-        rows = rows[: _clamp(limit, 1, 700)]
+        rows = rows[offset:offset + _clamp(limit, 1, 700)]
         census = {}
         if detail == "census":
-            lists, missing = await self._status_lists([(1, 3), (2, 3)], modes=True)
-            modes = {str(v["insCode"]): v.get("yMarNSC") for v in lists.pop("modes", []) if v.get("insCode")}
+            lists, missing = await self._status_lists([(1, 3), (2, 3)])
+            if any(not r.get("trading_mode") for r in rows):
+                missing.append("modes")
             suspended = set()
             for source, records in lists.items():
                 for v in records:
@@ -398,17 +399,17 @@ class Bourse:
             fields = ("symbol", "market", "board_code", "ins_code", "instrument_id", "sector_code", "volume")
             for i, row in enumerate(rows):
                 code = str(row.get("ins_code") or "")
-                mode = modes.get(code)
+                mode = row.get("trading_mode")
                 halted = True if code in suspended else None if incomplete or not code else False
                 rows[i] = {**{k: row.get(k) for k in fields}, "trading_mode": mode, "suspended": halted,
                            "conflict": None if halted is None else bool(row.get("volume") and halted),
-                           "normal_mode": None if not mode else mode == "NO" and row.get("board_code") != "NS"}
+                           "normal_mode": None if not mode or not row.get("board_code") else mode == "NO" and row.get("board_code") != "NS"}
         elif detail != "full":
             rows = [_compact_watch(r) for r in rows]
         else:
             rows = [{k: v for k, v in r.items() if k != "book"} for r in rows]
         note = None
-        if not rows and only_traded:
+        if not matched and only_traded:
             note = await self._idle_note("market_snapshot(date=<that day>) gives its end-of-day table.")
         return {
             **census, "total_instruments": total, "source": self.market_source, "matched": matched, "returned": len(rows),
