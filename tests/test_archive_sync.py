@@ -115,3 +115,22 @@ async def test_contract_unit_repair(db, monkeypatch):
     assert sync.merge(db, "1", "2026-12-01", "2026-12-30", [dict(BAR, qTotCap=110001)],
                       [CLIENT], 1000)[2] == ["2026-12-30"]
     assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22000,)
+
+
+async def test_existing_gap_requeued_once_from_contract_feed(db, monkeypatch):
+    monkeypatch.setattr(sync.asyncio, "sleep", AsyncMock())
+    db.executescript("""
+        CREATE TABLE archive_checks(ins_code TEXT PRIMARY KEY,target,checked_utc,status,gaps);
+        INSERT INTO archive_checks VALUES('1','2026-12-30',NULL,'incomplete','[]');
+        CREATE TABLE sync_queue(ins_code TEXT PRIMARY KEY,target,priority,attempts,since,retry);
+        INSERT INTO sync_queue VALUES('1','2026-12-30',0,3,'2026-11-25',9999999999);
+    """)
+    api = AsyncMock()
+    api.option_market_watch.return_value = [dict(insCode_C="1", contractSize=1000)]
+    api.daily_prices.return_value = [dict(BAR, qTotCap=110000)]
+    api.client_type_history_all.return_value = [CLIENT]
+    for _ in range(2):
+        await sync.batch(db, api, dt.date(2026, 12, 30))
+    api.instrument_info.assert_not_called()
+    api.daily_prices.assert_awaited_once()
+    assert db.execute("SELECT status FROM archive_checks").fetchone() == ("checked",)

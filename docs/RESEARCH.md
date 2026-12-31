@@ -66,3 +66,11 @@ Compose sets IRAN_BOURSE_COLLECT=1. The first MCP session starts one background 
 ## Walk-forward evaluation
 
 Use the existing research command with --walk-forward --forward prices.csv and repeat --additional-snapshot for later signal dates. Supply the original forward columns plus signal_date and, for each of entry and exit, suffixes _tradable, _halted, _limit_blocked and _value_rial. Pass 1 or 0 for each flag. Use --minimum-turnover in rial and --buy-bps and --sell-bps for assumed fees. Optional published_date must be on or before signal_date. Use ISO dates. Adjusted prices and dated execution evidence are caller supplied. Each period compares equal-weight observed returns with eligible peers and reports exclusions. Overlapping periods are not compounded.
+
+## Archive reconciliation and document limits
+
+Investor values for derivatives may be published per unit. The archive uses the exchange contract size only when both investor sides then match the published turnover in Rial and both volume totals match. Missing records stay unverified. The first upgrade requeues failed and incomplete instruments once.
+
+The collector indexes up to 250,000 characters per page. Interactive reads retain the 12,000-character limit. The file limit is 16 MiB. A scan can be PNG or JPEG despite its listed extension. XLSX attachments expose cached cells in chunks of 250 through codal_attachment. An empty_excel_export has no table cells. Check the structured report sheets instead.
+
+Financial statement listings for a specific issuer can remain cached for 120 seconds. Peer comparisons reuse the same validated pages as individual reports and omit cash flow for peers because the compared ratios use only income and balance sheet data.

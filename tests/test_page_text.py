@@ -37,3 +37,15 @@ def test_page_text(monkeypatch, mode):
     assert result["text_method"] == {"native": "pdf_text", "scan": "ocr", "missing": "unavailable"}[mode]
     assert result["text"] == (None if mode == "missing" else original)
     assert result["warning"]
+
+
+def test_archive_keeps_dense_page_text(monkeypatch):
+    text = "گزارش " * 3000
+
+    def run(args, *, stdout, **kwargs):
+        stdout.write(b"Pages: 1" if "pdfinfo" in args else
+                     b"\xff\xd8ok\xff\xd9" if "pdftoppm" in args else text.encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert _pdf_page(b"pdf", 1)[2]["truncated"]
+    assert _pdf_page(b"pdf", 1, text_limit=250000)[2]["text"] == text.strip()
