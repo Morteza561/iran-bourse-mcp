@@ -396,3 +396,16 @@ async def test_market_status_says_when_the_year_is_not_in_the_holiday_table(bour
     _at(monkeypatch, 2027, 6, 1, 10, 0)
     out = await bourse.market_status()
     assert out["holiday_calendar"]["covers_this_year"] is False and "religious" in out["holiday_calendar"]["note"]
+
+async def test_partial_census(bourse):
+    import asyncio
+
+    async def unavailable(*args):
+        raise asyncio.TimeoutError
+
+    bourse.api.market_watch_all = unavailable
+    bourse.api.supervision_list = unavailable
+    result = await bourse.market_watch(detail="census")
+    assert result["partial"] and result["returned"] == 4
+    assert all(r["suspended"] is None and r["normal_mode"] is None for r in result["rows"])
+    assert (await bourse.trading_status())["partial"]

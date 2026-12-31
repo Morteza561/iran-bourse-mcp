@@ -296,7 +296,7 @@ class Bourse:
         """
         try:
             feed = await self.api.market_watch_all()
-        except (NotAvailable, UpstreamError):
+        except (NotAvailable, UpstreamError, asyncio.TimeoutError):
             feed = []
         if not gateway_extras:
             if not feed:
@@ -344,6 +344,22 @@ class Bourse:
         ]
         return total, rows
 
+    async def _status_lists(self, keys, *, modes=False):
+        async def fetch(key):
+            call = self.api.market_watch_all() if key == "modes" else self.api.supervision_list(*key)
+            try:
+                rows = await asyncio.wait_for(call, timeout=6)
+            except (asyncio.TimeoutError, UpstreamError, NotAvailable):
+                return None
+            if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                return rows
+            return None
+
+        sources = [*keys, *(["modes"] if modes else [])]
+        data = dict(zip(sources, await asyncio.gather(*(fetch(k) for k in sources)), strict=True))
+        missing = [str(k) for k, v in data.items() if not v]
+        return {k: v for k, v in data.items() if v}, missing
+
     async def market_watch(
         self,
         market: str | None = None,
@@ -366,13 +382,27 @@ class Bourse:
         rows = rows[: _clamp(limit, 1, 700)]
         census = {}
         if detail == "census":
-            modes = {str(v["insCode"]):v.get("yMarNSC") for v in await self.api.market_watch_all() if v.get("insCode")}
-            suspended = {str(v["insCode"]) for source in (1, 2) for v in await self.api.supervision_list(source,3) if v.get("insCode")}
-            census = {"suspended_codes_all_markets":sorted(suspended), "truncated":matched>len(rows), "listing_coverage_verified":False}
-            rows = [{**{k:r.get(k) for k in ("symbol","market","board_code","ins_code","instrument_id","sector_code","volume")},
-                     "trading_mode":modes.get(r.get("ins_code")), "suspended":r.get("ins_code") in suspended,
-                     "conflict":bool(r.get("volume") and r.get("ins_code") in suspended),
-                     "normal_mode":modes.get(r.get("ins_code"))=="NO" and r.get("board_code")!="NS"} for r in rows]
+            lists, missing = await self._status_lists([(1, 3), (2, 3)], modes=True)
+            modes = {str(v["insCode"]): v.get("yMarNSC") for v in lists.pop("modes", []) if v.get("insCode")}
+            suspended = set()
+            for source, records in lists.items():
+                for v in records:
+                    code = v.get("insCode") or (v.get("instrument") or {}).get("insCode")
+                    if code:
+                        suspended.add(str(code))
+                    elif str(source) not in missing:
+                        missing.append(str(source))
+            incomplete = any(k != "modes" for k in missing)
+            census = {"suspended_codes_all_markets": sorted(suspended), "truncated": matched > len(rows),
+                      "listing_coverage_verified": False, "empty_or_unavailable_sources": missing, "partial": bool(missing)}
+            fields = ("symbol", "market", "board_code", "ins_code", "instrument_id", "sector_code", "volume")
+            for i, row in enumerate(rows):
+                code = str(row.get("ins_code") or "")
+                mode = modes.get(code)
+                halted = True if code in suspended else None if incomplete or not code else False
+                rows[i] = {**{k: row.get(k) for k in fields}, "trading_mode": mode, "suspended": halted,
+                           "conflict": None if halted is None else bool(row.get("volume") and halted),
+                           "normal_mode": None if not mode else mode == "NO" and row.get("board_code") != "NS"}
         elif detail != "full":
             rows = [_compact_watch(r) for r in rows]
         else:
@@ -1513,8 +1543,9 @@ class Bourse:
         except ValueError as exc:
             raise InputError(str(exc)) from exc
         if plan.kind in ("suspended", "supervision"):
-            fetched = await asyncio.gather(*(self.api.supervision_list(s, t) for s, t in plan.supervision_lists))
-            return status.shape_supervision(dict(zip(plan.supervision_lists, fetched, strict=True)), kind=plan.kind, symbol=plan.symbol, limit=plan.limit)
+            lists, missing = await self._status_lists(plan.supervision_lists)
+            result = status.shape_supervision(lists, kind=plan.kind, symbol=plan.symbol, limit=plan.limit)
+            return {**result, "partial": bool(missing), "empty_or_unavailable_sources": missing}
         if plan.kind == "state_changes":
             return status.shape_state_changes(await self.api.state_log(plan.state_top or 200), limit=plan.limit)
         inst = await self._inst(plan.symbol or "")
