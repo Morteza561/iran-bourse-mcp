@@ -1306,7 +1306,8 @@ def monthly_metrics(report):
     return {"template": "other", "largest_line_pct": pct(max(lines, default=None), sales)}
 
 
-def daily_screen(rows, clients, filings, min_value, sector):
+def daily_screen(rows, clients, filings, min_value, sector, *, multifactor=False,
+                 min_flow=None, max_pe=None, min_growth=None, normal_only=False, exclude_limits=False):
     from statistics import median
 
     from .text import match_key
@@ -1327,7 +1328,7 @@ def daily_screen(rows, clients, filings, min_value, sector):
         if sector and group != sector:
             continue
         volume = r.get("volume")
-        if not volume or not r.get("value") or r["value"] < min_value:
+        if not volume or not r.get("value"):
             skipped["no_trade_or_below_minimum"] += 1
             continue
         flow = by_code.get(str(r["ins_code"]))
@@ -1359,6 +1360,8 @@ def daily_screen(rows, clients, filings, min_value, sector):
                 if len(peers[group]) >= 4
                 else None,
                 "sector_sample": len(peers[group]),
+                **{k: r.get(k) for k in ("at_upper_limit", "at_lower_limit", "best_bid", "best_ask",
+                                         "buy_queue_probable", "sell_queue_probable", "trading_mode", "board_code")},
                 "at_limit": bool(r.get("at_upper_limit") or r.get("at_lower_limit")),
                 **filings_for_symbol,
             }
@@ -1382,7 +1385,33 @@ def daily_screen(rows, clients, filings, min_value, sector):
                 x["estimated_ytd_growth_vs_median_pp"] = round(
                     x["monthly"]["ytd_growth_pct"] - baseline, 2
                 )
-    results.sort(key=lambda r: (-r["estimated_net_individual_rial"], r["ins_code"]))
+    selected = []
+    for row in results:
+        flow_rial = row["estimated_net_individual_rial"]
+        pe, baseline = row["pe"], row["sector_positive_pe_median"]
+        relative = row.get("estimated_ytd_growth_vs_median_pp")
+        ytd = row.get("monthly", {}).get("ytd_growth_pct")
+        if row["value_rial"] < min_value:
+            skipped["no_trade_or_below_minimum"] += 1
+        elif normal_only and (row["trading_mode"] != "NO" or row["board_code"] in (None, "NS")):
+            skipped["non_normal_or_unknown_mode"] += 1
+        elif exclude_limits and row["at_limit"]:
+            skipped["price_limit"] += 1
+        elif min_flow is not None and flow_rial < min_flow:
+            skipped["flow"] += 1
+        elif max_pe is not None and not 0 < (pe or 0) <= max_pe:
+            skipped["pe_missing_or_outside_range"] += 1
+        elif min_growth is not None and (ytd is None or ytd < min_growth):
+            skipped["growth_missing_or_below_minimum"] += 1
+        elif multifactor and (not baseline or (pe or 0) <= 0 or relative is None):
+            skipped["incomplete_factors"] += 1
+        else:
+            if multifactor:
+                row["estimated_factors"] = {"positive_flow": flow_rial > 0, "below_sector_pe": pe < baseline,
+                                            "above_peer_growth": relative > 0}
+                row["estimated_score"] = sum(row["estimated_factors"].values())
+            selected.append(row)
+    results = sorted(selected, key=lambda r: (-r.get("estimated_score", 0), -r["estimated_net_individual_rial"], r["ins_code"]))
     return {
         "stock_universe": len(stocks),
         "matched": len(results),

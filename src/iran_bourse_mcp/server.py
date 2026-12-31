@@ -6,6 +6,7 @@ import asyncio
 import base64
 import datetime as dt
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -131,15 +132,27 @@ async def daily_research(
     sector_code: str = "",
     offset: Annotated[int, Field(ge=0)] = 0,
     limit: Annotated[int, Field(ge=1, le=100)] = 25,
+    multifactor: bool = False,
+    min_estimated_flow_rial: int | None = None,
+    max_positive_pe: Annotated[float | None, Field(gt=0)] = None,
+    min_ytd_growth_pct: float | None = None,
+    normal_mode_only: bool = False,
+    exclude_price_limits: bool = False,
+    expected_snapshot: str = "",
 ) -> dict:
-    """Market-wide research ranked by estimated net individual inflow. Includes sector P/E, EPS, liquidity and recent indexed Codal evidence over 45 days."""
+    """غربال سهام. Estimated Rial flow, queues, sector valuation and 45-day indexed filings. Multifactor requires complete data and scores one point each for inflow, cheaper positive P/E and above-peer YTD growth. Mode is not clearance to trade. Pass snapshot as expected_snapshot when paging to detect changes."""
     from . import shape
 
     (rows, _), clients = await asyncio.gather(
         svc()._market_rows(gateway_extras=False), svc().api.client_type_all()
     )
     signals = await asyncio.to_thread(evidence.filing_signals)
-    result = shape.daily_screen(rows, clients, signals, min_value_rial, sector_code)
+    result = shape.daily_screen(rows, clients, signals, min_value_rial, sector_code,
+                                multifactor=multifactor, min_flow=min_estimated_flow_rial, max_pe=max_positive_pe,
+                                min_growth=min_ytd_growth_pct, normal_only=normal_mode_only, exclude_limits=exclude_price_limits)
+    result["snapshot"] = hashlib.sha256(json.dumps(result["rows"], sort_keys=True).encode()).hexdigest()[:20]
+    if expected_snapshot and expected_snapshot != result["snapshot"]:
+        raise InputError("Research results changed. Restart at offset 0.")
     result["rows"] = result["rows"][offset : offset + limit]
     result["next_offset"] = offset + limit if offset + limit < result["matched"] else None
     return result

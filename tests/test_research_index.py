@@ -186,6 +186,12 @@ def test_peer_periods():
     results = shape.daily_screen(rows, clients, filings, 0, "")["rows"]
     assert results[0]["estimated_ytd_growth_vs_median_pp"] == -15
     assert "sector_ytd_growth_sample" not in results[4]
+    for i, row in enumerate(rows):
+        row.update(pe=8-i, value=1000+i, trading_mode="NO", board_code="A")
+    screen = shape.daily_screen(rows, clients, filings, 1003, "", multifactor=True, normal_only=True)
+    assert screen["matched"] == 1 and screen["rows"][0]["estimated_score"] == 3
+    assert screen["excluded"]["incomplete_factors"] == 1
+    assert not shape.daily_screen(rows, clients, filings, 0, "", min_growth=31, max_pe=3)["rows"]
 
 
 async def test_auditor_cover_index():

@@ -188,6 +188,7 @@ def shape_market_row(raw: dict, *, industries: dict[str, str] | None = None, gat
         "nav": _f(raw.get("pRedTran")) or None,
         "open_interest": _i(raw.get("buyOP")) or None,
         "sector_code": sector or None,
+        "trading_mode": raw.get("yMarNSC"),
         "board_code": (raw.get("cGrValCot") or "").strip() or None,
         "type_code": _i(raw.get("yVal")),
         "flow": _i(raw.get("flow")),
