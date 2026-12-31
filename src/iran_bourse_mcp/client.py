@@ -145,6 +145,13 @@ class Http:
             )
 
         client = self._get_client()
+        target = url
+        decision = "https://www.codal.ir/Reports/Decision.aspx?LetterSerial="
+        statement = "https://www.codal.ir/Reports/InterimStatement.aspx?LetterSerial="
+        if redirects and not as_json and method == "GET" and url.startswith(decision):
+            base, sep, sheet = url.partition("&sheetId=")
+            if sep and sheet.isascii() and sheet.isdecimal() and self._cache_get("statement:" + base):
+                target = statement + base[len(decision):].split("&")[0] + "&SheetId=" + sheet
         last_error: Exception | None = None
         for attempt in range(retries):
             try:
@@ -152,7 +159,11 @@ class Http:
                     if method == "POST" and body is not None:  # the ASMX services want a JSON body with this exact content type
                         response = await client.post(url, content=body.encode("utf-8"), headers={"Content-Type": "application/json; charset=utf-8"})
                     else:
-                        response = await client.get(url, follow_redirects=redirects)
+                        response = await client.get(target, follow_redirects=redirects and target == url)
+                        if target != url and response.status_code in (301, 302, 404) and not response.headers.get("retry-after"):
+                            self._evict("statement:" + base)
+                            target = url
+                            response = await client.get(url, follow_redirects=True)
                         if not redirects and response.is_redirect:
                             query = urlsplit(url).query
                             suffix = query.split("&")[0]
@@ -188,6 +199,11 @@ class Http:
                         self.codal.outcome(host,"search_denied",300)
                         raise UpstreamError("Codal refused search",status=403,reason="search_denied",retry_after=300)
                     self.codal.outcome(host,"valid")
+                # Learn only the exact official destination for this serial, never a caller-provided host.
+                if (redirects and not as_json and url.startswith(decision) and "&sheetId=" not in url
+                        and len(response.history) == 1 and ("var datasource" in data or 'name="ctl00$ddlTable"' in data)
+                        and str(response.url) == statement + url[len(decision):].split("&")[0]):
+                    self._cache_put("statement:" + url, True, 600)
                 self._cache_put(key, data, ttl, len(response.content))
                 return data
             if status == 204:

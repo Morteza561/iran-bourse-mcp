@@ -154,3 +154,22 @@ def test_empty_export_is_not_an_indexed_workbook():
     data = b'<html xmlns:x="urn:schemas-microsoft-com:office:excel"><h3>Sheet</h3></html>'
     with pytest.raises(ValueError, match="empty_excel_export"):
         shape.workbook_cells(data)
+
+
+async def test_statement_route_is_bound_to_the_observed_letter():
+    urls = []
+    def send(request):
+        urls.append(str(request.url))
+        if len(urls) == 1:
+            return httpx.Response(302, headers={"location": "/Reports/InterimStatement.aspx?LetterSerial=abc"})
+        return httpx.Response(200, text="var datasource = {}")
+
+    h = Http(transport=httpx.MockTransport(send))
+    h.codal.base = 0.001
+    base = "https://www.codal.ir/Reports/Decision.aspx?LetterSerial=abc&let=6"
+    await h.get_text(base)
+    await h.get_text(base+"&sheetId=0")
+    await h.get_text(base.replace("abc","xyz")+"&sheetId=0")
+    assert urls[2] == "https://www.codal.ir/Reports/InterimStatement.aspx?LetterSerial=abc&SheetId=0"
+    assert urls[3].endswith("Decision.aspx?LetterSerial=xyz&let=6&sheetId=0")
+    await h.aclose()

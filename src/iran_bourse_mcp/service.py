@@ -2131,7 +2131,7 @@ class Bourse:
         return sorted(best.values(), key=lambda r: (r["_end"], r["_months"] or 0, r["_rank"]), reverse=True)
 
     async def _statement_set(self, row: dict, kinds: tuple[str, ...]) -> dict:
-        first = await self.api.codal_page(row["Url"])
+        first = await self.api.codal_page(row["Url"], tracing_no=row.get("TracingNo"))
         options = cr.sheets(first)
         if not options:
             raise UpstreamError(f"Codal letter {row.get('TracingNo')} has no structured statements")
@@ -2142,7 +2142,7 @@ class Bourse:
             if sid is None:
                 out[kind] = {"available": False}
                 continue
-            html = first if sid == shown else await self.api.codal_page(row["Url"], sid)
+            html = first if sid == shown else await self.api.codal_page(row["Url"], sid, tracing_no=row.get("TracingNo"))
             ds = cr.datasource(html)
             if ds:
                 meta = cr.meta(ds)
@@ -2202,7 +2202,7 @@ class Bourse:
         except (UpstreamError, InputError):
             return
 
-    async def financial_statements(self, symbol: str, period: str = "latest", consolidated: bool = False, history: int = 1) -> dict:
+    async def financial_statements(self, symbol: str, period: str = "latest", consolidated: bool = False, history: int = 1, *, peer: bool = False) -> dict:
         if period not in ("latest", "annual"):
             raise InputError("period must be 'latest' (newest report, interim or annual) or 'annual' (newest full fiscal year)")
         inst, rows = await self._codal_letters(symbol, CODAL_STATEMENTS, length=12 if period == "annual" else None)
@@ -2212,7 +2212,8 @@ class Bourse:
         history = _clamp(history, 1, 6)
         latest = None
         while letters:
-            candidate = await self._statement_set(letters[0], ("income", "balance", "cashflow"))
+            kinds = ("income", "balance") if peer else ("income", "balance", "cashflow")
+            candidate = await self._statement_set(letters[0], kinds)
             if "زیرمجموعه" in (candidate["report"].get("report") or ""):  # a subsidiary's report under the parent's symbol
                 letters = letters[1:]
                 continue
@@ -2221,6 +2222,9 @@ class Bourse:
         if latest is None:
             return {"instrument": inst.brief(), "available": False, "note": "Only subsidiaries' statements were found under this symbol on Codal."}
         months = latest["report"].get("period_months")
+        if peer:
+            latest["ratios"] = cr.ratios(latest["income"], latest["balance"], {}, months)
+            return {"latest": latest}
         if (months or 12) < 12:
             await self._fill_last_year(symbol, latest, consolidated)
         profit = latest["income"].get("items", {}).get("net_profit", {}).get("current")

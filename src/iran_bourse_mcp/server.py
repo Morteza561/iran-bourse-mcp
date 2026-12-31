@@ -827,7 +827,7 @@ async def financial_statements(
         comparisons = []
         for peer in dict.fromkeys(peers):
             try:
-                other = await svc().financial_statements(peer, period, consolidated, 1)
+                other = await svc().financial_statements(peer, period, consolidated, 1, peer=True)
             except _EXPECTED_ERRORS:
                 comparisons.append({"symbol": peer, "status": "unavailable"})
                 continue

@@ -362,11 +362,13 @@ class TseApi:
         query.update({k: str(v) for k, v in params.items() if v is not None})
         async with self.http.codal.slot():
             url = f"{CODAL_SEARCH}?{urlencode(query)}"
+            # Allow the first page to remain warm through a multi-company statement read.
+            ttl = 120 if query["LetterType"] == "6" and query.get("Symbol") else SHORT
             try:
-                return await self.http.get_json(url, ttl=SHORT) or {}
+                return await self.http.get_json(url, ttl=ttl) or {}
             except UpstreamError as exc:
                 if exc.reason == "captcha" and await self._clear_codal_captcha():
-                    return await self.http.get_json(url, ttl=SHORT) or {}
+                    return await self.http.get_json(url, ttl=ttl) or {}
                 raise
 
     async def codal_page(self, url: str, sheet: int | None = None, *, tracing_no: int | None = None) -> str:
