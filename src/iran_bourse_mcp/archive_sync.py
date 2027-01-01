@@ -221,6 +221,18 @@ async def batch(db, api, target):
         old_gaps = json.loads(previous or "[]")
         # Anchor the correction window to the cursor, never to the oldest unresolved gap.
         start = dt.date.fromisoformat(since) - dt.timedelta(days=7)
+        # Audit both directions within six months of known traded sessions.
+        floor = (target - dt.timedelta(days=180)).isoformat()
+        holes = db.execute("""
+            SELECT p.date FROM daily_prices p WHERE p.ins_code=? AND p.date BETWEEN ? AND ?
+              AND p.trade_count>0 AND NOT EXISTS (SELECT 1 FROM client_types c
+                WHERE c.ins_code=p.ins_code AND c.date=p.date)
+            UNION
+            SELECT c.date FROM client_types c WHERE c.ins_code=? AND c.date BETWEEN ? AND ?
+              AND NOT EXISTS (SELECT 1 FROM daily_prices p
+                WHERE p.ins_code=c.ins_code AND p.date=c.date)
+        """, (code, floor, end, code, floor, end))
+        old_gaps = sorted(set(old_gaps).union(row[0] for row in holes))
         if old_gaps:
             start = min(start, dt.date.fromisoformat(min(old_gaps)))
         days = (target - start).days

@@ -176,6 +176,7 @@ ImageOps.exif_transpose(im).convert("RGB").save(sys.stdout.buffer, "JPEG", quali
         text = "" if scan else run("pdftotext", "-layout", "-f", str(page), "-l", str(page), "-", "-").decode().strip()
     except (OSError, subprocess.SubprocessError, UnicodeError):
         text = ""
+    native = text
     method = "pdf_text"
     words = re.findall(r"\b[A-Za-z]{4,}\b", text)
     readable_latin = len(words) >= 12 and sum(map(len, words)) >= len("".join(text.split())) * 0.4
@@ -186,6 +187,8 @@ ImageOps.exif_transpose(im).convert("RGB").save(sys.stdout.buffer, "JPEG", quali
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             logging.getLogger(__name__).warning("OCR unavailable page=%d error=%s", page, type(exc).__name__)
             text = ""
+    if not text and native and len(re.findall(r"[آ-غف-ی]", native)) >= 4:
+        text, method = native, "partial_pdf_text"
     return pages, image, {
         "text": text[:text_limit] or None, "text_method": method if text else "unavailable",
         "is_ocr": bool(text and method == "ocr"),
@@ -206,6 +209,7 @@ class Bourse:
         self.resolver = Resolver(self.api)
         self.market_source = "tsetmc"
         self._render_lock = asyncio.Lock()
+        self._attachment_slots = asyncio.Semaphore(2)
         self._codal_rows: OrderedDict[int, tuple[float, dict]] = OrderedDict()
         self._past_memo: dict[tuple, Any] = {}
 
@@ -1907,29 +1911,35 @@ class Bourse:
         if not 1 <= index <= len(files) or page < 1:
             raise InputError("Choose a listed attachment index and a positive page number.")
         file = files[index - 1]
-        async with self._render_lock:
+        async with self._attachment_slots:
             data = await self.api.codal_pdf(file["url"], tracing_no)
-            if data.startswith(b"PK"):
-                try:
-                    doc = await asyncio.to_thread(shape.workbook_cells, data)
-                except Exception as exc:
-                    raise UpstreamError("Unsupported or damaged workbook", reason="invalid_workbook") from exc
-                cells = doc["cells"]
-                pages = 1 if for_index else (len(cells) + 249) // 250
-                if page > pages:
-                    raise InputError("Workbook page out of range.")
-                if not for_index:
-                    doc["cells"] = dict(list(cells.items())[(page-1)*250:page*250])
-                return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages,
-                        "total_cells": len(cells), **doc}, None
+            async with self._render_lock:
+                return await self._render_attachment(data, tracing_no, index, file, page, extract_text, for_index)
+
+    @staticmethod
+    async def _render_attachment(data, tracing_no, index, file, page, extract_text, for_index):
+        if data.startswith(b"PK"):
             try:
-                pages, image, extracted = await asyncio.to_thread(_pdf_page, data, page, extract_text, 250000 if for_index else 12000)
-            except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                logging.getLogger(__name__).warning("codal trace=%s index=%s page=%s render=%s", tracing_no, index, page, type(exc).__name__)
-                raise UpstreamError("PDF page unavailable. Check the page number, use the direct link or install poppler-utils.") from exc
+                doc = await asyncio.to_thread(shape.workbook_cells, data)
+            except Exception as exc:
+                raise UpstreamError("Unsupported or damaged workbook", reason="invalid_workbook") from exc
+            cells = doc["cells"]
+            pages = 1 if for_index else (len(cells) + 249) // 250
+            if page > pages:
+                raise InputError("Workbook page out of range.")
+            if not for_index:
+                doc["cells"] = dict(list(cells.items())[(page-1)*250:page*250])
+            return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages,
+                    "total_cells": len(cells), **doc}, None
+        try:
+            pages, image, extracted = await asyncio.to_thread(_pdf_page, data, page, extract_text, 250000 if for_index else 12000)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logging.getLogger(__name__).warning("codal trace=%s index=%s page=%s render=%s", tracing_no, index, page, type(exc).__name__)
+            raise UpstreamError("PDF page unavailable. Check the page number, use the direct link or install poppler-utils.") from exc
         logging.getLogger(__name__).info("codal trace=%s index=%s page=%s extraction=%s chars=%d", tracing_no, index, page,
                                          extracted.get("text_method", "disabled"), len(extracted.get("text") or ""))
-        return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages, **extracted}, image
+        return {"tracing_no": tracing_no, "file": file, "page": page, "pages": pages,
+                "format": "pdf" if data.startswith(b"%PDF") else "image", **extracted}, image
 
     async def search_attachment(self, tracing_no: int, index: int, page: int, query: str):
         """Return the first matching page and image, or an explicit continuation."""

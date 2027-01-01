@@ -113,6 +113,11 @@ def tool(**kwargs: Any):
                             isinstance(coverage, dict) and (coverage.get("missing_including_rejected") or coverage.get("errors"))
                         ) or (result.get("comparison") or {}).get("status") == "previous_unavailable":
                             counts["partial"] += 1
+                    if isinstance(result, dict) and (
+                        any(r["status"] != "recovered" for r in result.get("recovery", []))
+                        or any(r["status"] == "unavailable" for r in result.get("peer_comparison", []))
+                    ):
+                        counts["partial"] += 1
                     return result
             except _EXPECTED_ERRORS as exc:
                 raise ToolError(str(exc)) from exc
@@ -220,8 +225,8 @@ async def codal_evidence(
     offset: Annotated[int, Field(ge=0)] = 0,
     previous: int | None = None,
 ) -> dict:
-    """Indexed report, linked revisions and evidence differences. Part is report, sheet:ID, excel, files or pdf:INDEX:PAGE (0=report). Optional previous supplies a comparison. Check incomplete, then verify OCR on original images."""
-    return await asyncio.to_thread(evidence.inspect_filing, tracing_no, part, offset, previous)
+    """Indexed report, linked revisions and evidence differences. Part is report, sheet:ID, excel, files or pdf:INDEX:PAGE (0=report). Optional previous supplies a comparison. Missing parts share 30 seconds for recovery when collection is enabled. Check recovery and incomplete, then verify OCR on original images."""
+    return await evidence.recover_filing(svc(), tracing_no, part, offset, previous)
 
 
 @tool()
@@ -811,6 +816,25 @@ async def codal_attachment(
     return blocks
 
 
+_statement_retries = {}
+
+
+def _statement_retry(key, fetch):
+    if key not in _statement_retries:
+        if len(_statement_retries) >= 4:
+            raise UpstreamError("Statement recovery busy")
+        task = asyncio.create_task(fetch())
+        _statement_retries[key] = task
+
+        def done(task):
+            _statement_retries.pop(key, None)
+            if not task.cancelled():
+                task.exception()
+
+        task.add_done_callback(done)
+    return _statement_retries[key]
+
+
 @tool()
 async def financial_statements(
     symbol: Symbol,
@@ -822,14 +846,40 @@ async def financial_statements(
     """A company's financial statements from Codal (صورت‌های مالی): income statement, balance sheet and cash flow, each as key items for this period, the same period last year and the last full year (revenue, cost of revenue, gross/operating/net profit, EPS, total assets, equity, debt, cash, operating cash flow, capex, dividends paid...), plus margins, growth, ROE/ROA on trailing twelve months, current ratio and leverage. Banks (loans, customer deposits, loan interest, fee income, loans-to-deposits) and insurers (premiums, claims, technical reserves, loss ratio) are read in their own templates. Amendments and audited re-issues replace earlier versions. Amounts in million rial, EPS in rial. For the full tables of a letter use codal_letter."""
     from . import shape
 
-    result = await svc().financial_statements(symbol, period, consolidated, history)
+    remaining = evidence.RECOVERY_SECONDS
+    loop = asyncio.get_running_loop()
+
+    async def read(name, is_peer):
+        nonlocal remaining
+
+        async def fetch():
+            return await svc().financial_statements(name, period, consolidated,
+                                                   1 if is_peer else history, peer=is_peer)
+
+        try:
+            return await fetch()
+        except UpstreamError as exc:
+            if (exc.retry_after or exc.status not in (500, 502, 503, 504)
+                    or remaining <= 0):
+                raise
+            start = loop.time()
+            try:
+                return await asyncio.wait_for(asyncio.shield(_statement_retry(
+                    (name, period, consolidated, history, is_peer), fetch)), remaining)
+            except asyncio.TimeoutError:
+                raise UpstreamError("Recovery continues in the background. Retry this comparison.") from exc
+            finally:
+                remaining -= loop.time() - start
+
+    result = await read(symbol, False)
     if peers and result.get("latest"):
         comparisons = []
         for peer in dict.fromkeys(peers):
             try:
-                other = await svc().financial_statements(peer, period, consolidated, 1, peer=True)
+                other = await read(peer, True)
             except _EXPECTED_ERRORS:
-                comparisons.append({"symbol": peer, "status": "unavailable"})
+                comparisons.append({"symbol": peer, "status": "unavailable",
+                                    "warning": "Missing peer statements. Exclude from rankings."})
                 continue
             comparisons.append(shape.compare_statements(result["latest"], other.get("latest"), peer))
         result["peer_comparison"] = comparisons

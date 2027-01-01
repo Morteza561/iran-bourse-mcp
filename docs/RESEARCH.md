@@ -74,3 +74,13 @@ Investor values for derivatives may be published per unit. The archive uses the 
 The collector indexes up to 250,000 characters per page. Interactive reads retain the 12,000-character limit. The file limit is 16 MiB. A scan can be PNG or JPEG despite its listed extension. XLSX attachments expose cached cells in chunks of 250 through codal_attachment. An empty_excel_export has no table cells. Check the structured report sheets instead.
 
 Financial statement listings for a specific issuer can remain cached for 120 seconds. Peer comparisons reuse the same validated pages as individual reports and omit cash flow for peers because the compared ratios use only income and balance sheet data.
+
+## Coverage and recovery
+
+With collection enabled, the initial scan schedules five years of publication dates, newest first. Existing days and older records survive restarts. Historical discovery yields to current listings and pauses at 3,000 active document jobs. A reserved oldest-job turn prevents starvation. One historical page per 20 busy cycles is the normal budget. Upstream cooldowns and disk limits still apply.
+
+In research_health, monthly_coverage counts reconciled listing days separately from discovered and clean parts. New attachment formats are identified from the bytes. Older entries may show only an extraction method. The index size excludes external caches and WAL. Use queue and issues_by_reason to distinguish deferred work, partial documents and exhausted jobs. Measure a recent month before projecting a completion date.
+
+codal_evidence can fetch a missing requested part or revision with one shared 30-second wait. Pending work continues in the current process. The collector resumes registered jobs after restart. Check recovery, incomplete and the original source before comparing. Uncached formulas and spreadsheet errors do not count as verified values. Transient statement HTTP 5xx failures get one bounded retry for selected statuses. No retry overrides 403, 429 or Retry-After.
+
+The market archive checks for unmatched traded prices and investor records in the last 180 days per scheduled instrument, plus previously known gaps. This cannot identify sessions absent from both feeds.

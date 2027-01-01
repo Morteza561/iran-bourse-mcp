@@ -1158,11 +1158,15 @@ def workbook_cells(data: bytes) -> dict:
         )
         cells = {}
         size = 0
+        missing = 0
         for path in names:
             if not re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", path):
                 continue
             for cell in xml(path).iterfind(".//{*}c"):
                 value = cell.findtext("{*}v")
+                if cell.get("t") == "e" or (not value and cell.find("{*}f") is not None):
+                    missing += 1
+                    continue
                 if cell.get("t") == "inlineStr":
                     value = string(cell)
                 elif cell.get("t") == "s":
@@ -1183,6 +1187,7 @@ def workbook_cells(data: bytes) -> dict:
     return {
         "cells": cells,
         "text_method": "xlsx_cached",
+        **({"unavailable_cells": missing} if missing else {}),
         "is_ocr": False,
         "note": "Physical worksheet IDs. Cached values, no formula recalculation or formatting.",
     }

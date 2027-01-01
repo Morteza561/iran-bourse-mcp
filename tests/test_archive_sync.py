@@ -177,3 +177,9 @@ async def test_delayed_history_recheck(db, monkeypatch):
     api.daily_prices.assert_awaited_with("1", 15)
     assert db.execute("SELECT status,reason FROM archive_checks").fetchone() == ("checked", None)
     assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22,)
+
+    # A traded session missing from the saved gap list must still be repaired.
+    db.execute("DELETE FROM client_types WHERE date='2026-12-20'")
+    db.execute("UPDATE sync_queue SET retry=1, attempts=0, since='2026-12-30'")
+    await sync.batch(db, api, day)
+    assert db.execute("SELECT count(*) FROM client_types").fetchone()[0] == 2

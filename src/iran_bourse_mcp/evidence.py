@@ -48,6 +48,10 @@ def connect():
     CREATE INDEX IF NOT EXISTS evidence_health ON evidence(
         part,trace,error,attempts,updated,(payload IS NOT NULL),
         CASE WHEN json_valid(payload) THEN json_extract(payload,'$.pages') END);
+    CREATE INDEX IF NOT EXISTS attachment_formats ON evidence(
+        part,trace,error,CASE WHEN json_valid(payload) THEN
+          coalesce(json_extract(payload,'$.format'),json_extract(payload,'$.text_method')) END)
+        WHERE part GLOB 'pdf:*:1' AND part NOT GLOB 'pdf:0:*';
     CREATE INDEX IF NOT EXISTS evidence_jobs ON evidence(trace,part,priority,retry,error)
         WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable')) AND attempts<3;
     CREATE TABLE IF NOT EXISTS collection_state(id INTEGER PRIMARY KEY, resume_documents INTEGER);
@@ -250,6 +254,8 @@ async def process(db, b, job):
         )
         if part.startswith("pdf:") and not (doc.get("text") or doc.get("cells")):
             warning = "unreadable"
+        if doc.get("unavailable_cells") or doc.get("text_method") == "partial_pdf_text":
+            warning = "index_limit"
         with db:
             for name, priority in children:
                 enqueue(db, trace, name, priority)
@@ -313,6 +319,7 @@ def next_document(db, now, turn):
         AND retry<=:now AND attempts<3
         AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>:now)
         ORDER BY CASE WHEN :kind IS NULL THEN evidence.rowid
+                      WHEN priority<0 THEN -1
                       WHEN {PART_KIND}=:kind THEN 0 ELSE 1 END,
                  CASE WHEN error='truncated' THEN -1
                       WHEN part LIKE 'pdf:%' AND part NOT LIKE 'pdf:%:1' THEN 0
@@ -339,6 +346,9 @@ async def tick(db, b, step, document_turn=0):
                     WHERE part LIKE 'pdf:%' AND error IN ('invalid_pdf','index_limit','UpstreamError')""")
                 db.execute("""UPDATE evidence SET attempts=0,priority=1
                     WHERE part='excel' AND payload IS NULL AND error IN ('ReadError','ValueError','invalid_workbook')""")
+            if db.execute("INSERT OR IGNORE INTO index_repairs VALUES('short_native_text')").rowcount:
+                db.execute("""UPDATE evidence SET attempts=0,error='truncated'
+                    WHERE part LIKE 'pdf:%' AND error='unreadable'""")
             # Revisit old auditor covers whose links to financial sheets were omitted.
             db.execute("""UPDATE evidence SET error='truncated' WHERE part='report'
                 AND error IS NULL AND payload IS NOT NULL AND json_type(payload,'$.text')='text'
@@ -361,6 +371,7 @@ async def tick(db, b, step, document_turn=0):
                 "INSERT OR IGNORE INTO scans(day) VALUES(?)",
                 (jdate(from_date(today - dt.timedelta(days=i))),),
             )
+    recent = jdate(from_date(today - dt.timedelta(days=2)))
     scan = (
         db.execute(
             "SELECT day,page FROM scans WHERE retry<=? ORDER BY day DESC LIMIT 1", (now,)
@@ -368,7 +379,12 @@ async def tick(db, b, step, document_turn=0):
         if not last or now - last >= 15
         else None
     )
-    job = None if scan and step % 3 == 0 else next_document(db, now, document_turn)
+    historical = scan and scan[0] < recent
+    if historical and db.execute("SELECT count(*) FROM evidence INDEXED BY evidence_jobs "
+                                 "WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable')) "
+                                 "AND attempts<3").fetchone()[0] >= 3000:
+        scan = None
+    job = None if scan and step % (20 if historical else 3) == 0 else next_document(db, now, document_turn)
     if scan and not job:
         try:
             await discover(db, b, *scan)
@@ -385,7 +401,13 @@ async def tick(db, b, step, document_turn=0):
                 getattr(exc, "reason", None) or getattr(exc, "status", None) or type(exc).__name__,
             )
     elif job:
-        await process(db, b, job)
+        key = (job[0], job[1])
+        if key not in _running:
+            _running.add(key)
+            try:
+                await process(db, b, job)
+            finally:
+                _running.remove(key)
     return (5 if scan or job else 15), document_turn + int(job is not None)
 
 
@@ -393,8 +415,12 @@ _collector_status = {}
 
 
 def _prepare():
-    with closing(connect()):
-        pass
+    today = tehran_now().date()
+    start = today.replace(year=today.year - 5, day=28 if (today.month, today.day) == (2, 29) else today.day)
+    with closing(connect()) as db, db:
+        db.executemany("INSERT OR IGNORE INTO scans(day) VALUES(?)",
+                       ((jdate(from_date(today - dt.timedelta(days=i))),)
+                        for i in range((today - start).days + 1)))
 
 
 async def collect(b):
@@ -445,10 +471,37 @@ def health():
             result["documents_paused_until"] = db.execute(
                 "SELECT max(resume_documents) FROM collection_state"
             ).fetchone()[0]
+            result["monthly_coverage"] = [dict(r) for r in db.execute("""
+                WITH counts AS (SELECT day,count(*) n FROM filings GROUP BY day)
+                SELECT substr(day,1,7) month,count(*) days,count(checked) started,
+                  count(*) FILTER(WHERE error IS NULL AND page=1 AND expected=coalesce(n,0)
+                    AND retry>0) reconciled_days,
+                  count(error) listing_errors,sum(coalesce(n,0)) filings
+                FROM scans LEFT JOIN counts USING(day) GROUP BY month ORDER BY month DESC""")]
+            result["index_bytes"] = (db.execute("PRAGMA page_count").fetchone()[0]
+                                     * db.execute("PRAGMA page_size").fetchone()[0])
+            months = {m["month"]: m for m in result["monthly_coverage"]}
+            for month, jobs, clean in db.execute("""
+                SELECT substr(day,1,7),count(*),
+                    count(*) FILTER(WHERE payload IS NOT NULL AND error IS NULL)
+                FROM evidence INDEXED BY evidence_health JOIN filings USING(trace) GROUP BY 1"""):
+                if month in months:
+                    months[month].update(discovered_parts=jobs, clean_parts=clean)
+            result["queue"] = [dict(r) for r in db.execute(f"""
+                SELECT {PART_KIND} kind,min(day) oldest_day,
+                   sum(retry<=?) ready,sum(retry>?) deferred
+                FROM evidence INDEXED BY evidence_jobs JOIN filings USING(trace)
+                WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable')) AND attempts<3
+                GROUP BY kind""", (now, now))]
+            result["issues_by_reason"] = [dict(r) for r in db.execute(f"""
+                SELECT {PART_KIND} kind,error,count(*) jobs,sum(attempts>=3) exhausted
+                FROM evidence INDEXED BY evidence_health WHERE error IS NOT NULL
+                GROUP BY kind,error ORDER BY jobs DESC LIMIT 50""")]
             result["days"] = [
                 dict(r)
                 for r in db.execute("""SELECT scans.*,count(trace) discovered
-                FROM scans LEFT JOIN filings USING(day) GROUP BY day ORDER BY day DESC LIMIT 10""")
+                FROM scans LEFT JOIN filings USING(day) WHERE checked IS NOT NULL OR error IS NOT NULL
+                GROUP BY day ORDER BY day DESC LIMIT 10""")
             ]
             result["documents"] = [
                 dict(r)
@@ -481,6 +534,12 @@ def health():
                     count(*) known, sum(indexed_pages>0) started, sum(complete) complete
                 FROM files GROUP BY kind""")
             ]
+            result["attachment_formats"] = [dict(r) for r in db.execute("""
+                SELECT coalesce(CASE WHEN json_valid(payload) THEN
+                  coalesce(json_extract(payload,'$.format'),json_extract(payload,'$.text_method')) END,
+                  'unknown') format_or_legacy_method, count(*) files
+                FROM evidence INDEXED BY attachment_formats
+                WHERE part GLOB 'pdf:*:1' AND part NOT GLOB 'pdf:0:*' GROUP BY 1""")]
             result["examples"] = [
                 dict(r)
                 for r in db.execute("""SELECT trace,part,error,attempts FROM evidence INDEXED BY evidence_health
@@ -488,7 +547,7 @@ def health():
             ]
             if (result["documents_paused_until"] or 0) > now:
                 alerts.append("document_cooldown")
-            if any(d["error"] for d in result["days"]):
+            if any(d["listing_errors"] for d in result["monthly_coverage"]):
                 alerts.append("listing_error")
             if any(d["issues"] for d in result["documents"]):
                 alerts.append("extraction_issues")
@@ -532,6 +591,115 @@ def health():
     result["note"] = (
         "Jalali listing days. Times are Unix seconds unless UTC. Discovery counts do not certify document coverage. PDF counts are pages discovered so far."
     )
+    return result
+
+
+_running = set()
+_recoveries = {}
+RECOVERY_SECONDS = 30
+
+
+async def _recover(b, trace, part):
+    if not re.fullmatch(r"report|excel|files|sheet:[0-9]{1,6}|pdf:[0-9]{1,6}:[1-9][0-9]{0,5}", part):
+        return "unsupported_part"
+    with closing(connect()) as db:
+        if db.execute("SELECT 1 FROM collection_state WHERE resume_documents>?", (_now(),)).fetchone():
+            return "deferred"
+        if not db.execute("SELECT 1 FROM filings WHERE trace=?", (trace,)).fetchone():
+            row = await b._codal_row(trace)
+            if row["TracingNo"] != trace:
+                return "identity_mismatch"
+            with db:
+                register(db, row, ascii_digits(row["PublishDateTime"]))
+        prerequisites = []
+        if part.startswith("sheet:"):
+            prerequisites.append("report")
+        elif part.startswith("pdf:"):
+            _, idx, number = part.split(":")
+            if idx != "0":
+                prerequisites.append("files")
+            if number != "1":
+                prerequisites.append(f"pdf:{idx}:1")
+        for name in [*prerequisites, part]:
+            key = (trace, name)
+            while key in _running:
+                await asyncio.sleep(0.2)
+            job = db.execute("""SELECT trace,part,raw,payload IS NOT NULL AS ready,error,
+                attempts,retry FROM evidence JOIN filings USING(trace) WHERE trace=? AND part=?""",
+                key).fetchone()
+            if not job and name == part and part.startswith("pdf:") and int(number) > 1:
+                first = db.execute("SELECT json_extract(payload,'$.pages') FROM evidence "
+                                   "WHERE trace=? AND part=?", (trace, f"pdf:{idx}:1")).fetchone()
+                if first and isinstance(first[0], int) and int(number) <= first[0]:
+                    with db:
+                        enqueue(db, trace, part, -1)
+                    job = db.execute("""SELECT trace,part,raw,0 AS ready,NULL AS error,0 AS attempts,0 AS retry FROM evidence
+                        JOIN filings USING(trace) WHERE trace=? AND part=?""", key).fetchone()
+            if not job:
+                return "not_discovered"
+            if job["ready"] and not job["error"]:
+                continue
+            if name != part and job["ready"]:
+                continue
+            if job["attempts"] >= 3 or job["error"] in ("index_limit", "unreadable"):
+                return job["error"] or "exhausted"
+            with db:
+                db.execute("UPDATE evidence SET priority=-1 WHERE trace=? AND part=?", key)
+            if job["retry"] > _now() or db.execute(
+                    "SELECT 1 FROM collection_state WHERE resume_documents>?", (_now(),)).fetchone():
+                return "deferred"
+            _running.add(key)
+            try:
+                await process(db, b, job[:3])
+            finally:
+                _running.remove(key)
+            error = db.execute("SELECT error FROM evidence WHERE trace=? AND part=?", key).fetchone()[0]
+            if error:
+                return error
+    return "recovered"
+
+
+async def recover_filing(b, trace, part, offset, previous):
+    async def inspect():
+        return await asyncio.to_thread(inspect_filing, trace, part, offset, previous)
+
+    out = await inspect()
+    if out.get("status") == "disabled" or os.getenv("IRAN_BOURSE_COLLECT") != "1":
+        return out
+    keys = [(v["tracing_no"], part) for v in out["versions"]
+            if any(p["part"] == part and not p["indexed"] for p in v["parts"])]
+    if previous and out.get("missing_trace") == trace and previous != trace:
+        keys.append((previous, part))
+    if out.get("missing_trace"):
+        keys.append((out["missing_trace"], part))
+    if out.get("part_status") == "not_indexed":
+        keys.insert(0, (trace, part))
+    if not keys:
+        return out
+    tasks = {}
+    for key in dict.fromkeys(keys):
+        if key not in _recoveries and len(_recoveries) < 4:
+            task = asyncio.create_task(_recover(b, *key))
+            _recoveries[key] = task
+
+            def done(task, key=key):
+                _recoveries.pop(key, None)
+                if not task.cancelled() and task.exception():
+                    log.warning("recovery trace=%s part=%s reason=%s", *key,
+                                type(task.exception()).__name__)
+
+            task.add_done_callback(done)
+        tasks[key] = _recoveries.get(key)
+    active = [task for task in tasks.values() if task]
+    if active:
+        await asyncio.wait(active, timeout=RECOVERY_SECONDS)
+    result = await inspect()
+    result["recovery"] = [
+        {"trace": n, "part": name, "status": "busy" if not task else
+         "in_progress" if not task.done() else "failed" if task.cancelled() or task.exception()
+         else task.result()} for (n, name), task in tasks.items()]
+    if any(item["status"] != "recovered" for item in result["recovery"]):
+        result["warning"] += " Missing evidence may change comparisons. Recheck the listed parts."
     return result
 
 

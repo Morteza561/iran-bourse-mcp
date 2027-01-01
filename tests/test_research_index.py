@@ -317,3 +317,93 @@ async def test_busy_recovery(tmp_path, monkeypatch):
         await e.collect(b)
     assert states[0][0] == 5 and states[0][1]["reason"] == "SQLITE_BUSY"
     assert states[1][1]["failures"] == 0 and states[1][1]["ticks"] == 1
+
+
+async def test_backfill_and_shared_recovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    monkeypatch.setenv("IRAN_BOURSE_COLLECT", "1")
+    monkeypatch.setattr(e, "RECOVERY_SECONDS", 0.05)
+    e._prepare()
+    e._prepare()
+    months = e.health()["monthly_coverage"]
+    assert 1825 <= sum(m["days"] for m in months) <= 1829
+    with closing(e.connect()) as db, db:
+        e.register(db, ROW, ROW["PublishDateTime"])
+        e.register(db, dict(ROW, TracingNo=2), ROW["PublishDateTime"])
+    gate = e.asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        await gate.wait()
+        return {"text": "گزارش"}
+
+    b = AsyncMock()
+    b.codal_letter.side_effect = delayed
+    a, c = await e.asyncio.gather(*(e.recover_filing(b, 2, "report", 0, 1) for _ in range(2)))
+    assert [r["status"] for r in a["recovery"]] == ["in_progress"] * 2
+    assert a == c and b.codal_letter.await_count == 2
+    gate.set()
+    await e.asyncio.gather(*e._recoveries.values())
+    result = await e.recover_filing(b, 2, "report", 0, 1)
+    assert "گزارش" in result["content"] and "recovery" not in result
+    assert not e.health()["queue"]
+
+
+async def test_recovery_obeys_pause(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    with closing(e.connect()) as db, db:
+        e.register(db, ROW, ROW["PublishDateTime"])
+        db.execute("INSERT INTO collection_state VALUES(1,?)", (e._now() + 100,))
+    b = AsyncMock()
+    assert await e._recover(b, 1, "report") == "deferred"
+    b.codal_letter.assert_not_called()
+
+
+def test_formula_without_cached_value():
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as book:
+        book.writestr("xl/worksheets/sheet1.xml",
+                      '<sheet><c r="A1"><v>0</v></c><c r="B1"><f>A1</f></c></sheet>')
+    result = shape.workbook_cells(data.getvalue())
+    assert result["cells"] == {"sheet1!A1": "0"} and result["unavailable_cells"] == 1
+
+
+async def test_cached_render_during_slow_download(monkeypatch):
+    from iran_bourse_mcp.service import Bourse
+
+    b = Bourse()
+    gate = e.asyncio.Event()
+    started = e.asyncio.Event()
+
+    async def download(url, trace):
+        if trace == 1:
+            started.set()
+            await gate.wait()
+        return b"data"
+
+    monkeypatch.setattr(b, "_codal_row", AsyncMock(return_value={
+        "HasAttachment": True, "Url": "/Reports/Attachment.aspx?LetterSerial=abc"}))
+    monkeypatch.setattr(b.api, "codal_page", AsyncMock(return_value="html"))
+    monkeypatch.setattr(cr, "attachment_list", lambda html: [{"url": "test"}])
+    monkeypatch.setattr(b.api, "codal_pdf", download)
+    monkeypatch.setattr(b, "_render_attachment", AsyncMock(return_value=({}, None)))
+    slow = e.asyncio.create_task(b.codal_attachment(1, 1, 1))
+    try:
+        await e.asyncio.wait_for(started.wait(), 1)
+        await e.asyncio.wait_for(b.codal_attachment(2, 1, 1), 1)
+    finally:
+        gate.set()
+        await slow
+        await b.aclose()
+
+
+@pytest.mark.parametrize("status,expected", [(503, 3), (403, 2), (429, 2)])
+async def test_statement_recovery(monkeypatch, status, expected):
+    from iran_bourse_mcp import server
+
+    b = AsyncMock()
+    b.financial_statements.side_effect = [
+        {"latest": {"report": {}}}, UpstreamError("stop", status=status), {"available": False}]
+    monkeypatch.setattr(server, "svc", lambda: b)
+    result = await server.financial_statements("فولاد", peers=["فملی"])
+    assert b.financial_statements.await_count == expected
+    assert result["peer_comparison"][0]["status"] == "unavailable"
