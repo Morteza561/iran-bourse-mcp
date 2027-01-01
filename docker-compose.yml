@@ -1,7 +1,9 @@
 services:
   codal-fork:
     image: iran-bourse-codal-fork:0.6.0-research.15
-    build: .
+    build:
+      context: .
+      dockerfile: ${CODAL_DOCKERFILE:-Dockerfile}
     pull_policy: build
     container_name: ${CODAL_CONTAINER:-codal-mcp}
     restart: unless-stopped

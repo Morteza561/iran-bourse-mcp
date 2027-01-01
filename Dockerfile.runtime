@@ -1,0 +1,6 @@
+# Portainer only: reuse the installed OCR models and dependencies during registry outages.
+# Unset CODAL_DOCKERFILE for a full build whenever dependencies change.
+ARG RUNTIME=iran-bourse-codal-fork:0.6.0-research.14
+FROM ${RUNTIME}
+COPY src/ /opt/release/
+ENV PYTHONPATH=/opt/release
