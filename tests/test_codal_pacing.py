@@ -187,3 +187,21 @@ async def test_cached_search_while_collector_holds_slot():
             assert cached == data
     finally:
         await http.aclose()
+
+
+async def test_codal_total_deadline_releases_queue():
+    from iran_bourse_mcp import metrics
+
+    async def stalled(request):
+        await asyncio.sleep(1)
+        return httpx.Response(200, json={})
+
+    http = Http(timeout=0.05, transport=httpx.MockTransport(stalled))
+    try:
+        with metrics.measure("financial_statements"):
+            assert metrics.interactive_read()
+            with pytest.raises(UpstreamError, match="deadline"):
+                await TseApi(http).codal_search(Symbol="فولاد")
+        assert not metrics.interactive_read() and not http.codal.busy
+    finally:
+        await http.aclose()

@@ -12,7 +12,7 @@ import sqlite3
 import unicodedata
 from contextlib import closing
 
-from . import shape
+from . import metrics, shape
 from .client import UpstreamError
 from .dates import TEHRAN_UTC_OFFSET, from_date, jdate, tehran_now
 from .pacing import background
@@ -333,6 +333,11 @@ async def tick(db, b, step, document_turn=0):
     now = _now()
     today = tehran_now().date()
     with db:
+        if step % 120 == 0:
+            db.execute("""UPDATE evidence SET attempts=2 WHERE attempts>=3 AND payload IS NULL
+                AND retry<=? AND updated<=? AND error IN
+                ('timeout','ReadTimeout','ConnectTimeout','ReadError','502','503','504')""",
+                       (now, now - 86400))
         if step == 0:
             db.execute("CREATE TABLE IF NOT EXISTS index_repairs(name TEXT PRIMARY KEY)")
             if db.execute(
@@ -440,6 +445,12 @@ async def collect(b):
                 raise OSError("Low free space")
             if step == 0:
                 await asyncio.to_thread(_prepare)
+            # Leave gaps between interactive sheet reads free, with bounded deferral.
+            for _ in range(15):
+                if not metrics.interactive_read():
+                    break
+                _collector_status.update(state="yielding")
+                await asyncio.sleep(2)
             _collector_status.update(state="working", started=_now(), retry_at=None)
             with closing(connect()) as db:
                 delay, document_turn = await tick(db, b, step, document_turn)

@@ -128,6 +128,17 @@ class Http:
         return await self._request("GET", url, None, ttl=ttl, retries=retries, as_json=as_json)
 
     async def _request(self, method: str, url: str, payload: Any, *, ttl: float, retries: int, as_json: bool, redirects: bool = True, attempt_timeout: float | None = None) -> Any:
+        request = self._attempts(method, url, payload, ttl=ttl, retries=retries, as_json=as_json,
+                                 redirects=redirects, attempt_timeout=attempt_timeout)
+        if not official(urlsplit(url).netloc):
+            return await request
+        # A redirect or retry must not restart the entire shared-slot budget.
+        try:
+            return await asyncio.wait_for(request, timeout=self._timeout)
+        except asyncio.TimeoutError as exc:
+            raise UpstreamError("Codal request deadline exceeded", reason="timeout") from exc
+
+    async def _attempts(self, method, url, payload, *, ttl, retries, as_json, redirects, attempt_timeout):
         body = None if payload is None else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         key = f"{'j' if as_json else 't'}:{url}" if method == "GET" else f"j:{method}:{url}#{body}"
         cached = self._cache_get(key) if redirects else None

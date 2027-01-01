@@ -10,6 +10,11 @@ from math import ceil
 _counts = ContextVar("request_counts", default=None)
 _recent = defaultdict(lambda: deque(maxlen=200))
 _totals = Counter()
+_active_reads = 0
+
+
+def interactive_read():
+    return _active_reads > 0
 
 
 def summary():
@@ -37,6 +42,9 @@ async def request_started(request):
 
 @contextmanager
 def measure(tool):
+    global _active_reads
+    priority = tool in ("financial_statements", "codal_letter", "monthly_activity", "codal_attachment")
+    _active_reads += priority
     counts = Counter()
     token = _counts.set(counts)
     started = time.monotonic()
@@ -45,6 +53,7 @@ def measure(tool):
         yield counts
         outcome = "partial" if counts["partial"] else "ok"
     finally:
+        _active_reads -= priority
         _counts.reset(token)
         _totals.update(counts)
         _totals["outcome_" + outcome] += 1
