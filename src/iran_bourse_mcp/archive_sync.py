@@ -219,7 +219,10 @@ async def batch(db, api, target):
     prices = flows = failures = request_failures = 0
     for code, since, priority, previous in queue:
         old_gaps = json.loads(previous or "[]")
-        start = dt.date.fromisoformat(min([since, *old_gaps])) - dt.timedelta(days=7)
+        # Anchor the correction window to the cursor, never to the oldest unresolved gap.
+        start = dt.date.fromisoformat(since) - dt.timedelta(days=7)
+        if old_gaps:
+            start = min(start, dt.date.fromisoformat(min(old_gaps)))
         days = (target - start).days
         status = "checked"
         reason = None

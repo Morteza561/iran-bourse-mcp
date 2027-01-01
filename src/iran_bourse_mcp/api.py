@@ -374,10 +374,13 @@ class TseApi:
             "PageNumber": "1",
         }
         query.update({k: str(v) for k, v in params.items() if v is not None})
+        url = f"{CODAL_SEARCH}?{urlencode(query)}"
+        cached = self.http._cache_get(f"j:{url}")
+        if cached is not None:
+            return cached or {}
         async with self.http.codal.slot():
-            url = f"{CODAL_SEARCH}?{urlencode(query)}"
             # Allow the first page to remain warm through a multi-company statement read.
-            ttl = 120 if query["LetterType"] == "6" and query.get("Symbol") else SHORT
+            ttl = 120 if query["LetterType"] in ("6", "58") and query.get("Symbol") else SHORT
             try:
                 return await self.http.get_json(url, ttl=ttl) or {}
             except UpstreamError as exc:

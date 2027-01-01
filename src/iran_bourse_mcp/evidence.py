@@ -509,7 +509,10 @@ def health():
                     max(checked_utc) last_checked FROM archive_checks GROUP BY target,status ORDER BY target DESC LIMIT 15""")
                 ]
                 result["outstanding"] = db.execute(
-                    "SELECT count(*) FROM sync_queue WHERE attempts<3"
+                    "SELECT count(*) FROM sync_queue WHERE attempts<3 OR retry>0"
+                ).fetchone()[0]
+                result["history_due"] = db.execute(
+                    "SELECT count(*) FROM sync_queue WHERE (attempts<3 OR retry>0) AND retry<=?", (now,)
                 ).fetchone()[0]
                 if "reason" in {r[1] for r in db.execute("PRAGMA table_info(archive_checks)")}:
                     result["history_gaps"] = [

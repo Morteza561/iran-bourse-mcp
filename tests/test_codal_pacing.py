@@ -173,3 +173,17 @@ async def test_statement_route_is_bound_to_the_observed_letter():
     assert urls[2] == "https://www.codal.ir/Reports/InterimStatement.aspx?LetterSerial=abc&SheetId=0"
     assert urls[3].endswith("Decision.aspx?LetterSerial=xyz&let=6&sheetId=0")
     await h.aclose()
+
+
+
+async def test_cached_search_while_collector_holds_slot():
+    data = {"Letters": [{"TracingNo": 1645701}]}
+    http = Http(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=data)))
+    api = TseApi(http)
+    try:
+        assert await api.codal_search(Symbol="فولاد", LetterType=58) == data
+        async with http.codal.slot():
+            cached = await asyncio.wait_for(api.codal_search(Symbol="فولاد", LetterType=58), 1)
+            assert cached == data
+    finally:
+        await http.aclose()

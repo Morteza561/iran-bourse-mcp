@@ -164,8 +164,16 @@ async def test_delayed_history_recheck(db, monkeypatch):
     assert db.execute("SELECT retry FROM sync_queue").fetchone()[0] > dt.datetime.now().timestamp() + 86000
     await sync.batch(db, api, day)
     assert api.daily_prices.await_count == 3
+    db.execute("UPDATE archive_checks SET gaps='[\"2026-12-20\"]'")
     db.execute("UPDATE sync_queue SET retry=1")
     api.client_type_history_all.return_value = [CLIENT]
     await sync.batch(db, api, day)
+    api.daily_prices.assert_awaited_with("1", 15)
+    assert db.execute("SELECT reason FROM archive_checks").fetchone() == ("missing_price",)
+    db.execute("UPDATE sync_queue SET retry=1")
+    api.daily_prices.return_value = [BAR, dict(BAR, dEven=20261220)]
+    api.client_type_history_all.return_value = [CLIENT, dict(CLIENT, recDate=20261220)]
+    await sync.batch(db, api, day)
+    api.daily_prices.assert_awaited_with("1", 15)
     assert db.execute("SELECT status,reason FROM archive_checks").fetchone() == ("checked", None)
     assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22,)
