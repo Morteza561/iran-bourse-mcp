@@ -227,3 +227,29 @@ async def test_quote_timeout(monkeypatch):
     monkeypatch.setattr(api, "QUOTE_TIMEOUT", 0.01)
     with pytest.raises(UpstreamError, match="timed out"):
         await TseApi(http).closing_info("1")
+
+
+
+@pytest.mark.parametrize("status", [None, 403, 429])
+async def test_quote_retries_stalled_connections_only(status):
+    attempts = []
+
+    def respond(request):
+        attempts.append(request.extensions["timeout"]["read"])
+        if status:
+            return httpx.Response(status)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("stalled", request=request)
+        return httpx.Response(200, json={"closingPriceInfo": {"pClosing": 6520}})
+
+    http = Http(transport=httpx.MockTransport(respond))
+    try:
+        if status:
+            with pytest.raises(UpstreamError) as err:
+                await TseApi(http).closing_info("1")
+            assert err.value.status == status and attempts == [6]
+        else:
+            assert await TseApi(http).closing_info("1") == {"pClosing": 6520}
+            assert attempts == [6, 6]
+    finally:
+        await http.aclose()

@@ -55,8 +55,11 @@ class TseApi:
                          "/ClosingPrice/GetClosingPriceInfo")
         started = time.monotonic()
         try:
-            request = self.http.get_json(f"{CDN}{path}", ttl=ttl)
-            data = await asyncio.wait_for(request, QUOTE_TIMEOUT) if fast else await request
+            if fast:
+                request = self.http.get_json(f"{CDN}{path}", ttl=ttl, retries=2, attempt_timeout=6)
+                data = await asyncio.wait_for(request, QUOTE_TIMEOUT)
+            else:
+                data = await self.http.get_json(f"{CDN}{path}", ttl=ttl)
         except asyncio.TimeoutError as exc:
             raise UpstreamError("TSETMC request timed out", reason="timeout") from exc
         finally:

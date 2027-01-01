@@ -127,7 +127,7 @@ class Http:
     async def get(self, url: str, *, ttl: float = 0.0, retries: int = 4, as_json: bool = True) -> Any:
         return await self._request("GET", url, None, ttl=ttl, retries=retries, as_json=as_json)
 
-    async def _request(self, method: str, url: str, payload: Any, *, ttl: float, retries: int, as_json: bool, redirects: bool = True) -> Any:
+    async def _request(self, method: str, url: str, payload: Any, *, ttl: float, retries: int, as_json: bool, redirects: bool = True, attempt_timeout: float | None = None) -> Any:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         key = f"{'j' if as_json else 't'}:{url}" if method == "GET" else f"j:{method}:{url}#{body}"
         cached = self._cache_get(key) if redirects else None
@@ -159,7 +159,8 @@ class Http:
                     if method == "POST" and body is not None:  # the ASMX services want a JSON body with this exact content type
                         response = await client.post(url, content=body.encode("utf-8"), headers={"Content-Type": "application/json; charset=utf-8"})
                     else:
-                        response = await client.get(target, follow_redirects=redirects and target == url)
+                        timeout = min(self._timeout, attempt_timeout) if attempt_timeout else client.timeout
+                        response = await client.get(target, follow_redirects=redirects and target == url, timeout=timeout)
                         if target != url and response.status_code in (301, 302, 404) and not response.headers.get("retry-after"):
                             self._evict("statement:" + base)
                             target = url
@@ -182,8 +183,10 @@ class Http:
                 continue
 
             status = response.status_code
-            if host == "cdn.tsetmc.com" and status >= 400 and response.headers.get("retry-after"):
-                cooldown = retry_seconds(response.headers["retry-after"]) or int(RATE_LIMIT_COOLDOWN)
+            if host == "cdn.tsetmc.com" and status >= 400 and (
+                response.headers.get("retry-after") or (attempt_timeout and status in (403, 429))
+            ):
+                cooldown = retry_seconds(response.headers.get("retry-after")) or int(RATE_LIMIT_COOLDOWN)
                 self._cooldown[host] = max(self._cooldown.get(host, 0), time.monotonic() + cooldown)
                 raise UpstreamError(f"HTTP {status} from {host}", status=status, retry_after=cooldown)
             if official(host) and (status in (403,429) or (status>=400 and response.headers.get("retry-after"))):
@@ -266,8 +269,8 @@ class Http:
                 f"Expected JSON from {url} but got: {snippet!r}", status=200, url=url
             ) from exc
 
-    async def get_json(self, url: str, *, ttl: float = 0.0, retries: int = 4) -> Any:
-        return await self.get(url, ttl=ttl, retries=retries, as_json=True)
+    async def get_json(self, url: str, *, ttl: float = 0.0, retries: int = 4, attempt_timeout: float | None = None) -> Any:
+        return await self._request("GET", url, None, ttl=ttl, retries=retries, as_json=True, attempt_timeout=attempt_timeout)
 
     async def get_text(self, url: str, *, ttl: float = 0.0, retries: int = 4) -> str:
         return await self.get(url, ttl=ttl, retries=retries, as_json=False)
