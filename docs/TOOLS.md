@@ -44,7 +44,7 @@ Codal discovery, extraction failures, history freshness and interactive request 
 
 ### `codal_evidence`
 
-Indexed report, linked revisions and evidence differences. Part is report, sheet:ID, excel, files or pdf:INDEX:PAGE (0=report). Optional previous supplies a comparison. Check incomplete, then verify OCR on original images.
+Indexed report, linked revisions and evidence differences. Part is report, sheet:ID, excel, files or pdf:INDEX:PAGE (0=report). Optional previous supplies a comparison. Missing parts share 30 seconds for recovery when collection is enabled. Check recovery and incomplete, then verify OCR on original images.
 
 | parameter | type | description |
 |---|---|---|
