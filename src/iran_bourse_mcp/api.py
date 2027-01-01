@@ -6,6 +6,7 @@ unit-explicit output is the job of :mod:`iran_bourse_mcp.shape`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -36,6 +37,7 @@ LIVE = 3.0  # seconds
 SHORT = 30.0
 HOUR = 3600.0
 STATIC = 6 * 3600.0
+QUOTE_TIMEOUT = 15.0
 
 
 CODAL_CAPTCHA_COOLDOWN = 300.0  # seconds to stop asking for report pages once Codal has shown its captcha
@@ -48,7 +50,19 @@ class TseApi:
 
     # -- plumbing ------------------------------------------------------------------------
     async def _cdn(self, path: str, key: str | None, ttl: float) -> Any:
-        data = await self.http.get_json(f"{CDN}{path}", ttl=ttl)
+        route = path.rsplit("/", 1)[0]
+        fast = route in ("/Instrument/GetInstrumentSearch", "/Instrument/GetInstrumentInfo",
+                         "/ClosingPrice/GetClosingPriceInfo")
+        started = time.monotonic()
+        try:
+            request = self.http.get_json(f"{CDN}{path}", ttl=ttl)
+            data = await asyncio.wait_for(request, QUOTE_TIMEOUT) if fast else await request
+        except asyncio.TimeoutError as exc:
+            raise UpstreamError("TSETMC request timed out", reason="timeout") from exc
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= 5:
+                _log.warning("slow TSETMC operation=%s elapsed_ms=%d", path.split("/")[2], elapsed * 1000)
         if key is None or not isinstance(data, dict):
             return data
         return data.get(key)
@@ -527,7 +541,7 @@ class TseApi:
                 self.http.codal.last = time.monotonic()
             raw = result if pdf else result.encode("utf8")
             self.http._cache_put(key, result, STATIC, len(raw))
-            await codal_cache.save([(key, raw)], 30 * codal_cache.DAY if pdf else int(STATIC))
+            await codal_cache.save([(key, raw)], 30 * codal_cache.DAY if pdf else 7 * codal_cache.DAY if tracing_no and kind == "letter" else int(STATIC))
             _log.info("codal trace=%s kind=%s cache=miss size=%d elapsed_ms=%d", tracing_no, kind,
                       len(result), (time.monotonic() - started) * 1000)
             return result

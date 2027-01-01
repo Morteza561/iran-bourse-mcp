@@ -201,3 +201,29 @@ async def test_rate_limiting_is_reported_as_such_and_the_host_is_left_alone_for_
     respx.get("https://cdn.tsetmc.com/api/other").mock(return_value=httpx.Response(200, json={"ok": 3}))
     assert await http.get_json("https://cdn.tsetmc.com/api/other") == {"ok": 3}  # and the host is retried after the cooldown
     await http.aclose()
+
+
+
+@respx.mock
+async def test_tsetmc_retry_after():
+    route = respx.get(URL).mock(return_value=httpx.Response(503, headers={"Retry-After": "1800"}))
+    http = Http()
+    for _ in range(2):
+        with pytest.raises(UpstreamError) as err:
+            await http.get_json(URL)
+        assert err.value.retry_after >= 1799
+    assert route.call_count == 1
+    await http.aclose()
+
+
+async def test_quote_timeout(monkeypatch):
+    from iran_bourse_mcp import api
+
+    async def stalled(*args, **kwargs):
+        await client_module.asyncio.Event().wait()
+
+    http = Http()
+    monkeypatch.setattr(http, "get_json", stalled)
+    monkeypatch.setattr(api, "QUOTE_TIMEOUT", 0.01)
+    with pytest.raises(UpstreamError, match="timed out"):
+        await TseApi(http).closing_info("1")

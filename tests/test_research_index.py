@@ -281,3 +281,39 @@ def test_health_counts_files_only_after_all_clean_pages(tmp_path, monkeypatch):
         "attachment": 4,
         "report_pdf": 2,
     }
+
+
+
+def test_reader_does_not_block_collector(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    with closing(e.connect()) as reader, closing(e.connect()) as writer:
+        reader.execute("BEGIN")
+        assert not reader.execute("SELECT * FROM evidence").fetchall()
+        with writer:
+            e.enqueue(writer, 1, "report", 1)
+        assert not reader.execute("SELECT * FROM evidence").fetchall()
+        reader.rollback()
+        assert reader.execute("SELECT trace FROM evidence").fetchone()[0] == 1
+
+
+async def test_busy_recovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("IRAN_BOURSE_CODAL_DB", str(tmp_path / "docs.db"))
+    monkeypatch.setattr(e, "_collector_status", {})
+    busy = e.sqlite3.OperationalError()
+    busy.sqlite_errorcode = e.sqlite3.SQLITE_BUSY
+    busy.sqlite_errorname = "SQLITE_BUSY"
+    monkeypatch.setattr(e, "tick", AsyncMock(side_effect=[busy, (5, 1)]))
+    states = []
+
+    async def pause(delay):
+        states.append((delay, e.health()["collector"]))
+        if len(states) == 2:
+            raise e.asyncio.CancelledError
+
+    b = AsyncMock()
+    b.http.codal.factor = 1
+    monkeypatch.setattr(e.asyncio, "sleep", pause)
+    with pytest.raises(e.asyncio.CancelledError):
+        await e.collect(b)
+    assert states[0][0] == 5 and states[0][1]["reason"] == "SQLITE_BUSY"
+    assert states[1][1]["failures"] == 0 and states[1][1]["ticks"] == 1

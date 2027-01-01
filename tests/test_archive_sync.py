@@ -145,3 +145,27 @@ def test_bad_dates_do_not_discard_valid_history(db):
     duplicate = dict(CLIENT, buy_I_Value=5)
     assert sync.merge(db, "1", "2026-12-01", "2026-12-30", [BAR], [CLIENT, duplicate])[2] == ["2026-12-30"]
     assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22,)
+
+
+
+async def test_delayed_history_recheck(db, monkeypatch):
+    monkeypatch.setattr(sync.asyncio, "sleep", AsyncMock())
+    api = AsyncMock()
+    api.market_watch_all.return_value = [dict(insCode="1", lva="الف", lvc="شرکت", flow=1, ztt=3, qtc=110)]
+    api.client_type_all.return_value = [CLIENT]
+    api.daily_prices.return_value = [BAR]
+    api.client_type_history_all.return_value = []
+    day = dt.date(2026, 12, 30)
+    for _ in range(3):
+        await sync.batch(db, api, day)
+        if _ < 2:
+            db.execute("UPDATE sync_queue SET retry=0")
+    assert db.execute("SELECT reason FROM archive_checks").fetchone() == ("empty_client_history",)
+    assert db.execute("SELECT retry FROM sync_queue").fetchone()[0] > dt.datetime.now().timestamp() + 86000
+    await sync.batch(db, api, day)
+    assert api.daily_prices.await_count == 3
+    db.execute("UPDATE sync_queue SET retry=1")
+    api.client_type_history_all.return_value = [CLIENT]
+    await sync.batch(db, api, day)
+    assert db.execute("SELECT status,reason FROM archive_checks").fetchone() == ("checked", None)
+    assert db.execute("SELECT buy_i_value FROM client_types").fetchone() == (22,)

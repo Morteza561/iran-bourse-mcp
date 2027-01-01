@@ -21,6 +21,10 @@ from .text import ascii_digits, match_key
 log = logging.getLogger(__name__)
 
 
+def _now():
+    return int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+
+
 def normalized(text):
     return match_key(unicodedata.normalize("NFKC", text)).translate(
         str.maketrans("", "", "\u202a\u202b\u202c\u202d\u202e٬,")
@@ -31,6 +35,7 @@ def connect():
     db = sqlite3.connect(os.environ["IRAN_BOURSE_CODAL_DB"], timeout=2)
     db.row_factory = sqlite3.Row
     db.executescript("""
+    PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS scans(day TEXT PRIMARY KEY, page INTEGER DEFAULT 1,
       expected INTEGER, retry INTEGER DEFAULT 0, error TEXT, checked INTEGER);
     CREATE TABLE IF NOT EXISTS filings(trace INTEGER PRIMARY KEY, day TEXT, symbol TEXT,
@@ -40,6 +45,11 @@ def connect():
       attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0, error TEXT,
       payload TEXT, normalized TEXT, updated INTEGER, PRIMARY KEY(trace,part));
     CREATE INDEX IF NOT EXISTS pending ON evidence(priority,retry) WHERE payload IS NULL;
+    CREATE INDEX IF NOT EXISTS evidence_health ON evidence(
+        part,trace,error,attempts,updated,(payload IS NOT NULL),
+        CASE WHEN json_valid(payload) THEN json_extract(payload,'$.pages') END);
+    CREATE INDEX IF NOT EXISTS evidence_jobs ON evidence(trace,part,priority,retry,error)
+        WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable')) AND attempts<3;
     CREATE TABLE IF NOT EXISTS collection_state(id INTEGER PRIMARY KEY, resume_documents INTEGER);
     """)
     return db
@@ -112,7 +122,7 @@ def register(db, row, published):
 
 
 async def discover(db, b, day, page):
-    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    now = _now()
     try:
         data = await b.api.codal_search(FromDate=day, ToDate=day, PageNumber=page)
         ingest(db, day, page, data, now)
@@ -197,7 +207,7 @@ async def extract(b, row, part):
 
 async def process(db, b, job):
     trace, part, raw = job
-    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    now = _now()
     try:
         if part == "predecessor":
             prior = json.loads(
@@ -247,9 +257,11 @@ async def process(db, b, job):
                 "UPDATE evidence SET payload=?,normalized=?,error=?,updated=? WHERE trace=? AND part=?",
                 (body, normalized(body), warning, now, trace, part),
             )
+    except sqlite3.Error:
+        raise
     except Exception as exc:
         status = getattr(exc, "status", None)
-        resume = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp()) + max(
+        resume = _now() + max(
             900, getattr(exc, "retry_after", 0)
         )
         reason = getattr(exc, "reason", None) or status or type(exc.__cause__ or exc).__name__
@@ -296,7 +308,7 @@ PART_KIND = """CASE WHEN part LIKE 'pdf:0:%' THEN 'report_pdf'
 def next_document(db, now, turn):
     kind = DOCUMENT_TURNS[turn % len(DOCUMENT_TURNS)]
     return db.execute(
-        f"""SELECT trace,part,raw FROM evidence JOIN filings USING(trace)
+        f"""SELECT trace,part,raw FROM evidence INDEXED BY evidence_jobs JOIN filings USING(trace)
         WHERE (payload IS NULL OR error NOT IN ('index_limit','unreadable'))
         AND retry<=:now AND attempts<3
         AND NOT EXISTS (SELECT 1 FROM collection_state WHERE resume_documents>:now)
@@ -311,7 +323,7 @@ def next_document(db, now, turn):
 
 
 async def tick(db, b, step, document_turn=0):
-    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    now = _now()
     today = tehran_now().date()
     with db:
         if step == 0:
@@ -377,7 +389,17 @@ async def tick(db, b, step, document_turn=0):
     return (5 if scan or job else 15), document_turn + int(job is not None)
 
 
+_collector_status = {}
+
+
+def _prepare():
+    with closing(connect()):
+        pass
+
+
 async def collect(b):
+    failures = 0
+    _collector_status.clear()
     background.set(True)
     step = 0
     document_turn = 0
@@ -390,20 +412,34 @@ async def collect(b):
                 < 1024**3
             ):
                 raise OSError("Low free space")
+            if step == 0:
+                await asyncio.to_thread(_prepare)
+            _collector_status.update(state="working", started=_now(), retry_at=None)
             with closing(connect()) as db:
                 delay, document_turn = await tick(db, b, step, document_turn)
                 delay = max(delay, 5 * b.http.codal.factor)
             step += 1
+            failures = 0
+            _collector_status.update(state="waiting", ticks=step, last_success=_now(),
+                                     failures=0, reason=None)
         except Exception as exc:
-            log.warning("codal collector paused reason=%s", type(exc).__name__)
-            delay = 900
+            failures += 1
+            code = getattr(exc, "sqlite_errorcode", 0) or 0
+            locked = code & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            delay = min(300, 5 * 2 ** min(failures - 1, 6)) if locked else 900
+            reason = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+            _collector_status.update(state="paused", reason=reason, failures=failures,
+                                     retry_at=_now() + delay)
+            log.warning("codal collector paused reason=%s retry_s=%d failures=%d", reason, delay, failures)
         await asyncio.sleep(delay)
 
 
 def health():
     alerts = []
-    result = {"alerts": alerts}
-    now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
+    result = {"alerts": alerts, "collector": _collector_status.copy()}
+    if result["collector"].get("state") == "paused":
+        alerts.append("collector_paused")
+    now = _now()
     if os.getenv("IRAN_BOURSE_CODAL_DB"):
         with closing(connect()) as db:
             result["documents_paused_until"] = db.execute(
@@ -418,11 +454,11 @@ def health():
                 dict(r)
                 for r in db.execute(
                     f"""SELECT {PART_KIND} kind,
-                    count(*) total,count(payload) AS [indexed],count(error) issues,
+                    count(*) total,sum(payload IS NOT NULL) AS [indexed],count(error) issues,
                     sum(attempts>=3) exhausted, max(updated) last_attempt,
                     count(*) FILTER (WHERE payload IS NOT NULL AND error IS NULL
                         AND updated BETWEEN ? AND ?) clean_last_hour
-                    FROM evidence GROUP BY kind""",
+                    FROM evidence INDEXED BY evidence_health GROUP BY kind""",
                     (now - 3600, now),
                 )
             ]
@@ -434,7 +470,7 @@ def health():
                         CAST(substr(part,5+instr(substr(part,5),':')) AS INTEGER) AS page_no,
                         CASE WHEN json_valid(payload) THEN json_extract(payload,'$.pages') END AS pages,
                         error
-                    FROM evidence WHERE part LIKE 'pdf:%'
+                    FROM evidence INDEXED BY evidence_health WHERE part LIKE 'pdf:%'
                 ), files AS (
                     SELECT trace,file_id,count(pages) AS indexed_pages,
                         count(*)=count(pages) AND min(pages)=max(pages) AND max(pages)=count(*)
@@ -447,7 +483,7 @@ def health():
             ]
             result["examples"] = [
                 dict(r)
-                for r in db.execute("""SELECT trace,part,error,attempts FROM evidence
+                for r in db.execute("""SELECT trace,part,error,attempts FROM evidence INDEXED BY evidence_health
                 WHERE error IS NOT NULL ORDER BY updated DESC LIMIT 10""")
             ]
             if (result["documents_paused_until"] or 0) > now:
@@ -475,7 +511,14 @@ def health():
                 result["outstanding"] = db.execute(
                     "SELECT count(*) FROM sync_queue WHERE attempts<3"
                 ).fetchone()[0]
-                if any(r["status"] != "checked" for r in result["history"]):
+                if "reason" in {r[1] for r in db.execute("PRAGMA table_info(archive_checks)")}:
+                    result["history_gaps"] = [
+                        dict(r) for r in db.execute("""
+                        SELECT coalesce(reason,'unclassified') reason,count(*) instruments,
+                            min(nullif(retry,0)) next_retry FROM archive_checks
+                        JOIN sync_queue USING(ins_code) WHERE status!='checked' GROUP BY reason""")
+                    ]
+                if result.get("history_gaps") or any(r["status"] != "checked" for r in result["history"]):
                     alerts.append("history_gaps")
                 if (
                     not result["history"]

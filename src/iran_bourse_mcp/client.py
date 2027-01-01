@@ -140,7 +140,7 @@ class Http:
             raise UpstreamError(
                 f"{host} is rate-limiting this client (HTTP 429). Not asking again for about {int(waiting) + 1} s; "
                 "retry later and avoid parallel requests.",
-                status=429,
+                status=429, retry_after=int(waiting) + 1,
                 url=url,
             )
 
@@ -177,10 +177,15 @@ class Http:
                 if official(host):
                     self.codal.outcome(host, type(exc).__name__)
                 last_error = exc
-                await asyncio.sleep(0.5 * (2**attempt))
+                if attempt + 1 < retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
                 continue
 
             status = response.status_code
+            if host == "cdn.tsetmc.com" and status >= 400 and response.headers.get("retry-after"):
+                cooldown = retry_seconds(response.headers["retry-after"]) or int(RATE_LIMIT_COOLDOWN)
+                self._cooldown[host] = max(self._cooldown.get(host, 0), time.monotonic() + cooldown)
+                raise UpstreamError(f"HTTP {status} from {host}", status=status, retry_after=cooldown)
             if official(host) and (status in (403,429) or (status>=400 and response.headers.get("retry-after"))):
                 raise UpstreamError(f"Codal HTTP {status} from {host}", status=status,
                                     reason=f"http_{status}", retry_after=retry_seconds(response.headers.get("retry-after")) or 0)
@@ -211,7 +216,8 @@ class Http:
                 return None
             if status in RETRY_STATUS:
                 last_error = UpstreamError(f"HTTP {status}", status=status, url=url)
-                await asyncio.sleep(0.6 * (2**attempt))
+                if attempt + 1 < retries:
+                    await asyncio.sleep(0.6 * (2**attempt))
                 continue
             if status in (400, 404, 500):
                 if status == 500 and attempt == 0 and retries > 1:

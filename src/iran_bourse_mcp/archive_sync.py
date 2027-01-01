@@ -144,7 +144,7 @@ def schedule(db, target, watch, active):
         ]
         db.executemany(
             """INSERT INTO sync_queue(ins_code,target,priority) VALUES(?,?,?)
-           ON CONFLICT(ins_code) DO UPDATE SET target=excluded.target,priority=excluded.priority,attempts=0""",
+           ON CONFLICT(ins_code) DO UPDATE SET target=excluded.target,priority=excluded.priority,attempts=0,retry=0""",
             work,
         )
     log.info("archive scheduled target=%s active=%d queued=%d", target, len(codes), len(work))
@@ -190,7 +190,7 @@ async def batch(db, api, target):
                         if code.isdecimal() and type(size) is int and size > 1:
                             sizes.append((code, size))
             except UpstreamError as exc:
-                if exc.status in (403, 429):
+                if exc.status in (403, 429) or exc.retry_after:
                     raise
         with db:
             db.execute("BEGIN")
@@ -203,21 +203,26 @@ async def batch(db, api, target):
         if db.execute("INSERT OR IGNORE INTO archive_repairs VALUES('isolate_bad_sessions')").rowcount:
             db.execute("""UPDATE sync_queue SET attempts=0,retry=0 WHERE ins_code IN (
                 SELECT ins_code FROM archive_checks WHERE status='failed')""")
+        if "reason" not in {r[1] for r in db.execute("PRAGMA table_info(archive_checks)")}:
+            db.execute("ALTER TABLE archive_checks ADD COLUMN reason TEXT")
     end = target.isoformat()
     if not db.execute("SELECT 1 FROM sync_queue WHERE target=?", (end,)).fetchone():
         watch = await api.market_watch_all()
         await asyncio.sleep(2)
         schedule(db, end, watch, await api.client_type_all())
     queue = db.execute(
-        """SELECT ins_code,since,priority FROM sync_queue
-        WHERE attempts<3 AND retry<=? ORDER BY attempts,priority,target,ins_code LIMIT 40""",
+        """SELECT ins_code,since,priority,gaps FROM sync_queue LEFT JOIN archive_checks USING(ins_code)
+        WHERE retry<=? AND (attempts<3 OR (retry>0 AND status IN ('failed','incomplete')))
+        ORDER BY attempts,priority,sync_queue.target,ins_code LIMIT 40""",
         (int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp()),),
     ).fetchall()
     prices = flows = failures = request_failures = 0
-    for code, since, priority in queue:
-        start = dt.date.fromisoformat(since) - dt.timedelta(days=7)
+    for code, since, priority, previous in queue:
+        old_gaps = json.loads(previous or "[]")
+        start = dt.date.fromisoformat(min([since, *old_gaps])) - dt.timedelta(days=7)
         days = (target - start).days
         status = "checked"
+        reason = None
         try:
             await asyncio.sleep(2)
             bars = await api.daily_prices(code, 0 if days > 180 else max(days + 5, 10))
@@ -227,13 +232,17 @@ async def batch(db, api, target):
             p, c, gaps = merge(db, code, start.isoformat(), end, bars, clients, size)
             prices += p
             flows += c
-            if priority <= 0 and not any(
-                str(b["dEven"]) == target.strftime("%Y%m%d") for b in bars
-            ):
+            # A shortened upstream response cannot certify a previously missing day.
+            dates = {str(b["dEven"]) for b in bars}
+            omitted = [d for d in old_gaps if d.replace("-", "") not in dates]
+            if priority <= 0 and target.strftime("%Y%m%d") not in dates:
                 gaps.append(end)
+            gaps = sorted(set(gaps + omitted))
             if gaps:
+                reason = ("missing_price" if omitted or (end in gaps and target.strftime("%Y%m%d") not in dates)
+                          else "empty_client_history" if not clients else "unreconciled_session")
                 status = "incomplete"
-                log.warning("archive incomplete code=%s first=%s gaps=%d", code, gaps[0], len(gaps))
+                log.warning("archive incomplete code=%s first=%s gaps=%d reason=%s", code, gaps[0], len(gaps), reason)
         except (UpstreamError, KeyError, TypeError, ValueError, OverflowError) as exc:
             log.warning(
                 "archive failed code=%s reason=%s status=%s",
@@ -241,27 +250,28 @@ async def batch(db, api, target):
                 type(exc).__name__,
                 getattr(exc, "status", None),
             )
-            if getattr(exc, "status", None) in (403, 429):
+            if getattr(exc, "status", None) in (403, 429) or getattr(exc, "retry_after", 0):
                 raise
             request_failures += isinstance(exc, UpstreamError)
-            gaps = [since]
+            reason = getattr(exc, "status", None) or type(exc).__name__
+            gaps = old_gaps or [since]
             status = "failed"
         failures += bool(gaps)
+        now = int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
         with db:
             db.execute(
-                "INSERT OR REPLACE INTO archive_checks(ins_code,target,status,gaps) VALUES(?,?,?,?)",
-                (code, end, status, json.dumps(gaps if status != "failed" else [])),
+                "INSERT OR REPLACE INTO archive_checks(ins_code,target,status,gaps,reason) VALUES(?,?,?,?,?)",
+                (code, end, status, json.dumps(gaps if status != "failed" else old_gaps), reason),
             )
             db.execute(
-                """UPDATE sync_queue SET since=?,attempts=CASE WHEN ? THEN attempts+1 ELSE 3 END,
-                          retry=? WHERE ins_code=?""",
+                """UPDATE sync_queue SET since=?,attempts=CASE WHEN ? THEN min(attempts+1,3) ELSE 3 END,
+                          retry=CASE WHEN ?=0 THEN 0 WHEN attempts>=2 THEN ?+86400 ELSE ?+1800 END WHERE ins_code=?""",
                 (
                     max(since, min(gaps)) if gaps else end,
                     bool(gaps),
-                    int(tehran_now().replace(tzinfo=dt.timezone(TEHRAN_UTC_OFFSET)).timestamp())
-                    + 1800
-                    if gaps
-                    else 0,
+                    bool(gaps),
+                    now,
+                    now,
                     code,
                 ),
             )
@@ -289,6 +299,9 @@ async def _run(path):
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 delay = await batch(db, TseApi(http), target)
+        except UpstreamError as exc:
+            delay = max(delay, exc.retry_after or 0)
+            log.warning("archive paused status=%s retry_s=%s", exc.status, delay)
         except Exception:
             log.exception("archive paused for 15 minutes")
         finally:

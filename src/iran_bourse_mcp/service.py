@@ -2263,7 +2263,7 @@ class Bourse:
         months = _clamp(months, 1, 12)
         reports = []
         for i, r in enumerate(letters[:months]):
-            html = await self.api.codal_page(r["Url"])
+            html = await self.api.codal_page(r["Url"], tracing_no=r.get("TracingNo"))
             ds = cr.datasource(html)
             if ds is None:
                 continue
